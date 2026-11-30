@@ -740,3 +740,97 @@ class TestMOBChargeLineique:
         reloaded = EC5.MOB._from_parent_class(batiment, connecteurs_int=connectors[0], connecteurs_ext=connectors[1])
         reloaded.load_walls_data(str(path))
         assert reloaded.data_walls["S1_W1"]["Charge linéique G"] == 10 * si.kN / si.m
+
+
+class TestMOBMultiEtages:
+    """Continuité verticale et descente des efforts jusqu'aux fondations."""
+
+    @pytest.fixture
+    def mob(self, batiment, connectors):
+        conn_int, conn_ext = connectors
+        return EC5.MOB._from_parent_class(batiment, connecteurs_int=conn_int, connecteurs_ext=conn_ext)
+
+    @staticmethod
+    def _floor(mob, etage, walls_x=((1.0, 2.4),), g_k_lin=0):
+        """Deux façades (Y=0 et Y=10, 20 m) et deux pignons (X=0 et X=20, 10 m)."""
+        names = []
+        # Xg : centre de raideur (murs identiques -> moyenne des milieux), origine de la façade en X=0.
+        x_facade = sum(p + length / 2 for p, length in walls_x) / len(walls_x)
+        for Xg, Yg, alpha, l_sys, walls in (
+            (x_facade, 0, 0, 20, walls_x),
+            (10, 10, 0, 20, ((1.0, 2.4),)),
+            (0, 5, 90, 10, ((1.0, 2.4),)),
+            (20, 5, 90, 10, ((1.0, 2.4),)),
+        ):
+            sys_name = mob.add_sys_wall(
+                h_etage=2.8, h_sys_MOB=2.5, l_sys_MOB=l_sys, etage=etage, Xg=Xg, Yg=Yg, alpha_sw=alpha
+            )
+            for position, length in walls:
+                wall = mob.add_wall_to_sys(
+                    sys_name=sys_name, position=position, l_MOB=length, couturage_ext_rive=150,
+                    couturage_ext_inter=300, g_k_lin=g_k_lin,
+                )
+                mob.add_panel_to_wall(
+                    wall_name=wall, number=2, h_panel=2500, b_panel=length * 500, position_panel="Extérieur"
+                )
+            names.append(sys_name)
+        return names
+
+    def test_ordre_des_etages(self, mob):
+        self._floor(mob, "R+1")
+        self._floor(mob, "RDC")
+        assert mob._floors_bottom_up() == ["RDC", "R+1"]
+        assert mob._floors_bottom_up(["R+1", "RDC"]) == ["R+1", "RDC"]
+
+    def test_cumul_cisaillement_et_soulevement(self, mob):
+        rdc = self._floor(mob, "RDC")
+        r1 = self._floor(mob, "R+1")
+        efforts = {
+            "RDC": {"Fw_Ed_ELS": 10, "Fw_Ed_ELU": 15, "XFw": 10, "YFw": 5},
+            "R+1": {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5},
+        }
+        loads = mob.calculate_building_loads(efforts)
+        assert mob.data_continuity["Continu"].all()
+        assert mob.data_continuity.loc[f"{rdc[0]}_W1", "Murs inférieurs"] == "fondations"
+        assert mob.data_continuity.loc[f"{r1[0]}_W1", "Murs inférieurs"] == f"{rdc[0]}_W1"
+        F_r1 = loads.loc[f"{r1[0]}_W1", "Fv,Ed,i ELU"].value
+        F_rdc = loads.loc[f"{rdc[0]}_W1", "Fv,Ed,i ELU"].value
+        assert np.isclose(F_r1, 4.5e3) and np.isclose(F_rdc, 4.5e3 + 7.5e3)
+        Ft_r1 = loads.loc[f"{r1[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value
+        Ft_rdc = loads.loc[f"{rdc[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value
+        assert np.isclose(Ft_r1, 4.5e3 * 2.5 / 2.4)
+        assert np.isclose(Ft_rdc, 12e3 * 2.5 / 2.4 + Ft_r1)
+        mob.taux_walls()
+        assert np.isclose(mob.taux_FvRd_walls.loc[f"{rdc[0]}_W1", "Fw,v,Ed"].value, 12e3)
+        # déplacement ELS du RDC sous l'effort cumulé 10 + 6 kN
+        d_rdc = mob.data_sys_walls_loads.loc[rdc[0], "delta,v,Ed,i ELS"].value
+        K = mob.data_Kser_sys_walls.loc[rdc[0], "Kser système de mur"].value
+        assert np.isclose(d_rdc, 8e3 / K)
+
+    def test_ouverture_etage_interrompt_la_file(self, mob, caplog):
+        # Façade Y=0 : à l'étage, mur décalé (ouverture au droit du mur du RDC) et un second mur aligné.
+        rdc = self._floor(mob, "RDC", walls_x=((1.0, 2.4), (10.0, 2.4)))
+        r1 = self._floor(mob, "R+1", walls_x=((5.0, 2.4), (10.0, 2.4)))
+        with caplog.at_level("WARNING"):
+            mob.calculate_building_loads({"R+1": {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5}})
+        cont = mob.data_continuity
+        assert not cont.loc[f"{rdc[0]}_W1", "Continu"] and "R+1" in cont.loc[f"{rdc[0]}_W1", "Motif"]
+        assert not cont.loc[f"{r1[0]}_W1", "Continu"] and "RDC" in cont.loc[f"{r1[0]}_W1", "Motif"]
+        assert cont.loc[f"{rdc[0]}_W2", "Continu"] and cont.loc[f"{r1[0]}_W2", "Continu"]
+        assert mob.data_Kser_walls.loc[f"{rdc[0]}_W1", "Kser mur"] == 0
+        assert "non contreventant" in caplog.text
+        loads = mob.data_walls_loads
+        assert loads.loc[f"{rdc[0]}_W1", "Fv,Ed,i ELU"].value == 0
+        # sans effort propre au RDC, le mur continu reçoit exactement l'effort de l'étage
+        assert np.isclose(
+            loads.loc[f"{rdc[0]}_W2", "Fv,Ed,i ELU"].value, loads.loc[f"{r1[0]}_W2", "Fv,Ed,i ELU"].value
+        )
+        assert np.isclose(abs(loads.loc[f"{r1[0]}_W2", "Fv,Ed,i ELU"].value), 4.5e3)
+
+    def test_charge_permanente_stabilisante_cumulee(self, mob):
+        rdc = self._floor(mob, "RDC", g_k_lin=20)
+        r1 = self._floor(mob, "R+1")
+        loads = mob.calculate_building_loads({"R+1": {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5}})
+        Ft_r1 = loads.loc[f"{r1[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value
+        expected = max(4.5e3 * 2.5 / 2.4 + Ft_r1 - 0.9 * 20e3 * 2.4 / 2, 0)
+        assert np.isclose(loads.loc[f"{rdc[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value, expected)
