@@ -99,8 +99,15 @@ class MOB(Batiment):
 
     @classmethod
     def _ratio_percent(cls, action, resistance) -> float:
-        """Taux action/résistance en %, infini si la résistance est nulle."""
+        """Taux action/résistance en %, infini si la résistance est nulle.
+
+        Un élément sans raideur ni résistance (ex. trumeau trop élancé) n'attire aucun effort
+        dans la répartition par raideur : son taux est nul et non infini.
+        """
         if cls._val(resistance) == 0:
+            effort = cls._val(action)
+            if effort != effort or abs(effort) < 1e-9:
+                return 0.0
             return float("inf")
         return round(abs(action * 100 / resistance), 2)
 

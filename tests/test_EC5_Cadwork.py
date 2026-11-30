@@ -216,6 +216,11 @@ class TestLoadCadworkData:
         assert mob.data_walls["S2_W1"]["Charge linéique G"] == 3 * si.kN / si.m
         assert "supérieure à l'étage" in caplog.text
 
+    def test_taux_nul_pour_systeme_sans_raideur(self):
+        assert EC5.MOB._ratio_percent(float("nan") * si.kN, 0 * si.kN) == 0.0
+        assert EC5.MOB._ratio_percent(0 * si.kN, 0 * si.kN) == 0.0
+        assert EC5.MOB._ratio_percent(1 * si.kN, 0 * si.kN) == float("inf")
+
     def test_matches_manual_definition(self, export, mob, tmp_path):
         path = tmp_path / "cadwork.json"
         path.write_text(json.dumps(export), encoding="utf-8")
@@ -289,8 +294,8 @@ class TestLoadCadworkData:
 
         assert mob._val(mob.data_walls_loads.loc["S5_W1", "Fv,Ed,i ELU"]) == 0
         mob.taux_walls()
-        assert math.isinf(mob.taux_FvRd_walls.loc["S5_W1", "Taux cisaillement (%)"])
-        assert math.isinf(mob.taux_FvRd_sys_walls.loc["S5", "Taux cisaillement (%)"])
+        assert mob.taux_FvRd_walls.loc["S5_W1", "Taux cisaillement (%)"] == 0.0
+        assert mob.taux_FvRd_sys_walls.loc["S5", "Taux cisaillement (%)"] == 0.0
         assert math.isinf(mob.taux_FvRd_sys_walls.loc["S5", "Taux déplacement (%)"])
 
     def test_unique_bim_storey_resolves_default_rdc(self, export, mob, tmp_path):
