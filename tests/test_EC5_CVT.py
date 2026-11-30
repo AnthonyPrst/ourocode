@@ -791,6 +791,16 @@ class TestMOBMultiEtages:
             mob.add_sys_wall(h_etage=2.8, h_sys_MOB=2.5, l_sys_MOB=5, etage=etage, z_base=z)
         assert mob._floors_bottom_up() == ["Bas", "Haut"]
 
+    def test_mur_sans_raideur_charge_stabilisante_reste_en_newtons(self, mob):
+        rdc = self._floor(mob, "RDC")
+        wall = mob.add_wall_to_sys(
+            sys_name=rdc[0], position=5.0, l_MOB=1.5, couturage_ext_rive=150,
+            couturage_ext_inter=300, g_k_lin=10,
+        )
+        mob.calculate_loads_and_deformations(Fw_Ed_ELS=10, Fw_Ed_ELU=15, XFw=10, YFw=5, etage="RDC")
+        assert mob.data_walls_loads.loc[wall, "Fv,Ed,i ELU"].dimensions == (0 * si.N).dimensions
+        assert mob.data_walls_loads.loc[wall, "Ft,Ed,i ELU (soulèvement)"] == 0 * si.N
+
     def test_cumul_cisaillement_et_soulevement(self, mob):
         rdc = self._floor(mob, "RDC")
         r1 = self._floor(mob, "R+1")

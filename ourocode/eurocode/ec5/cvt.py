@@ -102,6 +102,14 @@ class MOB(Batiment):
         return float(getattr(x, "value", x))
 
     @classmethod
+    def _distribute_force_by_stiffness(cls, force, stiffness, total_stiffness):
+        """Répartit une force par raideur en calculant d'abord un ratio sans dimension."""
+        total = cls._val(total_stiffness)
+        if not total:
+            return 0 * si.N
+        return force * (cls._val(stiffness) / total)
+
+    @classmethod
     def _ratio_percent(cls, action, resistance) -> float:
         """Taux action/résistance en %, infini si la résistance est nulle.
 
@@ -384,7 +392,7 @@ class MOB(Batiment):
             for wall_name, wall in self.data[etage][name]["Murs"].items():
                 Kw = self.data_Kser_walls.loc[wall_name, "Kser mur"]
                 # Un système sans raideur n'attire aucun effort (évite 0/0 = NaN).
-                Fv_wall = Fv_ELU * Kw / Ksw if self._val(Ksw) else 0 * si.N
+                Fv_wall = self._distribute_force_by_stiffness(Fv_ELU, Kw, Ksw)
                 self.data_walls_loads.loc[wall_name, "Étage"] = etage
                 self.data_walls_loads.loc[wall_name, "Fv,Ed,i ELU"] = Fv_wall
                 # traction dans le montant d'extrémité
@@ -396,7 +404,7 @@ class MOB(Batiment):
                     Kp = self.data_Kser_panels.loc[panel_name, "Kser,p unit."]
                     self.data_panels_loads.loc[panel_name, "Étage"] = etage
                     self.data_panels_loads.loc[panel_name, "Fv,Ed,i ELU"] = (
-                        Fv_wall * Kp / Kw if self._val(Kw) else 0 * si.N
+                        self._distribute_force_by_stiffness(Fv_wall, Kp, Kw)
                     )
 
         active_sys = {name for kind, name, *_ in elements if kind == "MOB"}
@@ -823,7 +831,10 @@ class MOB(Batiment):
                         if not panel["Contreventement"]:
                             continue
                         Kp = self.data_Kser_panels.loc[panel_name, "Kser,p unit."]
-                        self.data_panels_loads.loc[panel_name] = [etage, Fv * Kp / Kw if self._val(Kw) else 0 * si.N]
+                        self.data_panels_loads.loc[panel_name] = [
+                            etage,
+                            self._distribute_force_by_stiffness(Fv, Kp, Kw),
+                        ]
                     F_sys = F_sys + Fv
                     for below, ratio, sign in self._wall_transfers.get(wall_name, []):
                         tr_ELU[below] = tr_ELU.get(below, 0) + sign * ratio * self._val(Fv)
@@ -1953,7 +1964,7 @@ class MOB(Batiment):
 
                     if direct_loads:
                         if self._val(K_sw):
-                            F_w_Ed = direct_loads * K_w / K_sw
+                            F_w_Ed = self._distribute_force_by_stiffness(direct_loads, K_w, K_sw)
                         else:
                             F_w_Ed = direct_loads / len(sys_wall["Murs"])
                         if not hasattr(self, "data_walls_loads"):
@@ -1972,10 +1983,10 @@ class MOB(Batiment):
 
                         # Si des charges manuelles sont données
                         if direct_loads:
-                            F_f_Ed = (
-                                F_w_Ed
-                                * self.data_Kser_panels.loc[panel_name]["Kser,p unit."]
-                                / self.data_Kser_walls.loc[wall_name]["Kser mur"]
+                            F_f_Ed = self._distribute_force_by_stiffness(
+                                F_w_Ed,
+                                self.data_Kser_panels.loc[panel_name]["Kser,p unit."],
+                                self.data_Kser_walls.loc[wall_name]["Kser mur"],
                             )
                         else:
                             F_f_Ed = self.data_panels_loads.loc[panel_name]["Fv,Ed,i ELU"]
