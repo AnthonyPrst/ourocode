@@ -233,6 +233,35 @@ class TestCadworkExport:
         assert len(set(keys)) == 4
         assert sum(1 for p in facade["walls"][0]["panels"] if p["on_top_of"]) == 1
 
+    def test_panels_continuous_across_floor_margins_are_structural(self):
+        walls = [{"id": 1, "name": "Facade", "storey": "R+1", "xl": (1, 0, 0),
+                  "vertices": box(0, 5800, -100, 100, 3010, 5920)}]
+        panels = [
+            {"id": 10, "name": "OSB", "vertices": box(0, 1196, -112, -100, 2970, 5770)},
+            {"id": 11, "name": "OSB", "vertices": box(0, 1196, -112, -100, 5774, 5845)},
+        ]
+        export = cw.build_mob_export(walls, panels)
+        facade = _by_name(export)["Facade"]
+        assert export["visual_systems"] == []
+        assert len(facade["walls"]) == 1
+        out = facade["walls"][0]["panels"]
+        assert [p["cadwork_ids"] for p in out] == [[10], [11]]
+        assert out[1]["on_top_of"] == out[0]["key"]
+        assert not facade["non_structural_panels"]
+
+    def test_full_height_chain_is_not_rejected_with_separate_lintel(self):
+        walls = [{"id": 1, "name": "Facade", "storey": "RDC", "xl": (1, 0, 0),
+                  "vertices": box(0, 3000, -100, 100, 0, 2700)}]
+        panels = [
+            {"id": 10, "name": "OSB", "vertices": box(0, 1200, -112, -100, -20, 2580)},
+            {"id": 11, "name": "OSB", "vertices": box(0, 1200, -112, -100, 2650, 2700)},
+        ]
+        export = cw.build_mob_export(walls, panels)
+        facade = _by_name(export)["Facade"]
+        out = facade["walls"][0]["panels"]
+        assert [p["cadwork_ids"] for p in out] == [[10]]
+        assert [p["cadwork_ids"] for p in facade["non_structural_panels"]] == [[11]]
+
     def test_unbraced_wall_is_kept_for_visualisation_only(self):
         walls = [{"id": 1, "name": "Facade", "storey": "RDC", "xl": (1, 0, 0),
                   "vertices": box(0, 10000, -100, 100, 0, 2700)}]

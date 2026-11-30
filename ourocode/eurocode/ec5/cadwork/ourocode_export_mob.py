@@ -21,7 +21,10 @@ Règles de conversion (voir ``build_mob_export``) :
     - depuis la version 2, chaque panneau exporte aussi ``x_panel``/``z_panel`` et les positions
       individuelles ``x_positions``/``z_positions`` (mm, repère local de la paroi) ;
     - depuis la version 3, chaque paroi exporte ``wall_thickness`` (m), ses ouvertures réelles et
-      les panneaux hors trumeau plein dans ``non_structural_panels`` pour la visualisation.
+      les panneaux hors trumeau plein dans ``non_structural_panels`` pour la visualisation ;
+    - une colonne de panneaux est structurale lorsqu'elle est verticalement continue sur au moins
+      ``min_vertical_coverage`` de la hauteur de la paroi, ce qui accepte les retraits de rive et
+      les continuités de plancher sans compter les linteaux isolés.
 
 Le contenu de la sélection active est exporté ; à défaut, tous les éléments visibles.
 """
@@ -46,6 +49,9 @@ DEFAULT_OPTIONS = {
     "tolerance": 20.0,
     # Longueur minimale (mm) d'un trumeau conservé.
     "min_wall_length": 100.0,
+    # Fraction minimale de la hauteur de paroi couverte sans rupture verticale pour qu'une
+    # colonne de panneaux soit considérée contreventante (0,8 = 80 %).
+    "min_vertical_coverage": 0.8,
     # Nom de l'étage si l'élément n'est rattaché à aucun étage BIM.
     "default_storey": None,
 }
@@ -283,7 +289,8 @@ def build_mob_export(
             pos1 = max(p["s"][1] for p in inside)
             panels_out, rejected = _group_panels(
                 inside, warnings, wall_by_id[wid].get("name"), tol,
-                z_base=f["z"][0], wall_height=H)
+                z_base=f["z"][0], wall_height=H,
+                min_coverage=float(opt.get("min_vertical_coverage") or 0.8))
             rejected_pieces.extend(rejected)
             if not panels_out:
                 continue
@@ -369,21 +376,32 @@ def _mid_plan(frame):
     )
 
 
-def _covers_wall_height(col, z_base, wall_height, tol):
-    """Colonne verticale continue du bas au haut de la paroi ossature."""
+def _vertical_chains(col, tol):
+    """Sous-colonnes verticales sans rupture supérieure à la tolérance."""
+    chains, current = [], []
+    end = None
+    for panel in col:
+        if current and panel["z"][0] > end + tol:
+            chains.append(current)
+            current = []
+        current.append(panel)
+        end = panel["z"][1] if end is None else max(end, panel["z"][1])
+    if current:
+        chains.append(current)
+    return chains
+
+
+def _covers_wall_height(chain, wall_height, tol, min_coverage):
+    """Chaîne verticale continue couvrant suffisamment la hauteur de la paroi."""
     if wall_height is None:
         return True
-    covered = z_base
-    if not col or col[0]["z"][0] > z_base + tol:
+    if not chain:
         return False
-    for panel in col:
-        if panel["z"][0] > covered + tol:
-            return False
-        covered = max(covered, panel["z"][1])
-    return covered >= z_base + wall_height - tol
+    span = max(p["z"][1] for p in chain) - min(p["z"][0] for p in chain)
+    return span + tol >= wall_height * min_coverage
 
 
-def _group_panels(panels, warnings, wall_label, tol, z_base=0.0, wall_height=None):
+def _group_panels(panels, warnings, wall_label, tol, z_base=0.0, wall_height=None, min_coverage=0.8):
     """Regroupe les panneaux structuraux d'un trumeau et renvoie aussi les panneaux hors pleine hauteur."""
     out, rejected = [], []
     for side in ("Extérieur", "Intérieur"):
@@ -401,25 +419,26 @@ def _group_panels(panels, warnings, wall_label, tol, z_base=0.0, wall_height=Non
         singles = {}
         for col in columns:
             col.sort(key=lambda p: p["z"][0])
-            if not _covers_wall_height(col, z_base, wall_height, tol):
-                rejected.extend(col)
-                continue
-            if len(col) == 1:
-                p = col[0]
-                key = (round(p["h"]), round(p["b"]), round(p["thickness"], 1), p.get("material"))
-                singles.setdefault(key, []).append(p)
-                continue
-            if len(col) > 2:
-                warnings.append(
-                    f"Paroi {wall_label} : pile de {len(col)} panneaux, seuls les deux premiers sont liés (on_top_of)."
-                )
-            below = None
-            for i, p in enumerate(col):
-                entry = _panel_entry([p], side, z_base=z_base)
-                if i == 1:
-                    entry["on_top_of"] = below
-                out.append(entry)
-                below = entry["key"]
+            for chain in _vertical_chains(col, tol):
+                if not _covers_wall_height(chain, wall_height, tol, min_coverage):
+                    rejected.extend(chain)
+                    continue
+                if len(chain) == 1:
+                    p = chain[0]
+                    key = (round(p["h"]), round(p["b"]), round(p["thickness"], 1), p.get("material"))
+                    singles.setdefault(key, []).append(p)
+                    continue
+                if len(chain) > 2:
+                    warnings.append(
+                        f"Paroi {wall_label} : pile de {len(chain)} panneaux, seuls les deux premiers sont liés (on_top_of)."
+                    )
+                below = None
+                for i, p in enumerate(chain):
+                    entry = _panel_entry([p], side, z_base=z_base)
+                    if i == 1:
+                        entry["on_top_of"] = below
+                    out.append(entry)
+                    below = entry["key"]
         for group in singles.values():
             out.append(_panel_entry(group, side, z_base=z_base))
     return out, rejected
