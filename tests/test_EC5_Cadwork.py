@@ -175,6 +175,75 @@ class TestCadworkExport:
         reasons = {i["cadwork_id"]: i["reason"] for i in data["ignored"]}
         assert reasons[130].startswith("non parallèle")
 
+    def test_wall_thickness_openings_and_non_structural_panel_exported(self, export):
+        sud = _by_name(export)["Sud"]
+        assert export["version"] == 3
+        assert sud["wall_thickness"] == pytest.approx(0.2)
+        assert sud["openings"] == [{"position": 4.1, "length": 1.2, "z_position": 0.9, "height": 1.2}]
+        assert [p["cadwork_ids"] for p in sud["non_structural_panels"]] == [[120]]
+        assert sud["non_structural_panels"][0]["key"] == "cw120_vis"
+        assert export["visual_systems"] == []
+
+    def test_panel_crossing_opening_is_clipped_into_full_height_segments(self):
+        walls = [
+            {"id": 1, "name": "Facade", "storey": "RDC", "xl": (1, 0, 0),
+             "vertices": box(0, 10000, -100, 100, 0, 2700)},
+            {"id": 2, "name": "Refend", "storey": "RDC", "xl": (0, 1, 0),
+             "vertices": box(4900, 5100, 100, 4000, 0, 2700)},
+        ]
+        openings = [{"id": 50, "name": "Fenêtre", "vertices": box(4000, 5200, -100, 100, 900, 2100)}]
+        panels = [{"id": 10, "name": "OSB", "vertices": box(3500, 6000, -112, -100, 0, 2700)}]
+        export = cw.build_mob_export(walls, panels, openings)
+        facade = _by_name(export)["Facade"]
+        assert not export["ignored"]
+        assert len(facade["walls"]) == 2
+        left, right = facade["walls"]
+        assert (left["position"], left["l_MOB"]) == (3.5, 0.5)
+        assert (right["position"], right["l_MOB"]) == (5.2, 0.8)
+        keys = [p["key"] for wall in facade["walls"] for p in wall["panels"]]
+        assert keys == ["cw10_1", "cw10_2"]
+
+    def test_partial_height_panel_crossing_opening_stays_non_structural(self):
+        walls = [{"id": 1, "name": "Facade", "storey": "RDC", "xl": (1, 0, 0),
+                  "vertices": box(0, 10000, -100, 100, 0, 2700)}]
+        openings = [{"id": 50, "name": "Fenêtre", "vertices": box(4000, 5200, -100, 100, 900, 2100)}]
+        panels = [{"id": 10, "name": "OSB", "vertices": box(3500, 6000, -112, -100, 2100, 2700)}]
+        export = cw.build_mob_export(walls, panels, openings)
+        assert export["sys_walls"] == []
+        visual = export["visual_systems"][0]
+        assert visual["walls"] == []
+        assert [p["cadwork_ids"] for p in visual["non_structural_panels"]] == [[10]]
+        reasons = {i["cadwork_id"]: i["reason"] for i in export["ignored"]}
+        assert reasons[10] == "hors pleine hauteur de mur"
+
+    def test_stacked_panels_crossing_opening_are_clipped_as_structural_columns(self):
+        walls = [{"id": 1, "name": "Facade", "storey": "RDC", "xl": (1, 0, 0),
+                  "vertices": box(0, 10000, -100, 100, 0, 2700)}]
+        openings = [{"id": 50, "name": "Fenêtre", "vertices": box(4000, 5200, -100, 100, 900, 2100)}]
+        panels = [
+            {"id": 10, "name": "OSB", "vertices": box(3500, 6000, -112, -100, 0, 1350)},
+            {"id": 11, "name": "OSB", "vertices": box(3500, 6000, -112, -100, 1350, 2700)},
+        ]
+        export = cw.build_mob_export(walls, panels, openings)
+        facade = _by_name(export)["Facade"]
+        assert len(facade["walls"]) == 2
+        assert not facade["non_structural_panels"]
+        keys = [p["key"] for wall in facade["walls"] for p in wall["panels"]]
+        assert len(keys) == 4
+        assert len(set(keys)) == 4
+        assert sum(1 for p in facade["walls"][0]["panels"] if p["on_top_of"]) == 1
+
+    def test_unbraced_wall_is_kept_for_visualisation_only(self):
+        walls = [{"id": 1, "name": "Facade", "storey": "RDC", "xl": (1, 0, 0),
+                  "vertices": box(0, 10000, -100, 100, 0, 2700)}]
+        export = cw.build_mob_export(walls, [])
+        assert export["sys_walls"] == []
+        assert len(export["visual_systems"]) == 1
+        visual = export["visual_systems"][0]
+        assert visual["walls"] == []
+        assert visual["wall_thickness"] == pytest.approx(0.2)
+        assert visual["l_sys_MOB"] == pytest.approx(10.0)
+
 
 class TestLoadCadworkData:
     def test_regenerates_mob(self, export, mob, tmp_path):
