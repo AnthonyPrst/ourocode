@@ -949,3 +949,13 @@ class TestMOBMultiEtages:
         Fv = abs(loads.loc["S3_W1", "Fv,Ed,i ELU"].value)
         R_max = 2.4 * (pignon["w,up,Ed"].value / 2 + pignon["Δw,up,Ed"].value / 12)
         assert np.isclose(loads.loc["S3_W1", "Ft,Ed,i ELU (soulèvement)"].value, Fv * 2.5 / 2.4 + R_max)
+
+    def test_repartition_vent_altitudes_relatives_aux_fondations(self, mob):
+        for etage, z in (("Bas", 102.0), ("Haut", 104.8)):
+            for Xg, Yg, alpha, l_sys in ((10, 0, 0, 20), (10, 10, 0, 20), (0, 5, 90, 10), (20, 5, 90, 10)):
+                mob.add_sys_wall(
+                    h_etage=2.8, h_sys_MOB=2.5, l_sys_MOB=l_sys, etage=etage, Xg=Xg, Yg=Yg, alpha_sw=alpha, z_base=z
+                )
+        efforts = mob.distribute_wind_loads([{"Fw_Ed_ELS": 2, "Fw_Ed_ELU": 3, "ZFw": 4.2}])
+        assert np.isclose(efforts["Bas"]["Fw_Ed_ELU"], 1.5) and np.isclose(efforts["Haut"]["Fw_Ed_ELU"], 1.5)
+        assert np.isclose(mob.data_wind_levels.loc["Haut", "z niveau"].value, 5.6)

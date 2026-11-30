@@ -596,8 +596,8 @@ class MOB(Batiment):
         plancher (toiture), la résultante revient au dernier plancher. Le plancher haut de l'étage i
         est porté par les murs de l'étage i.
 
-        Niveaux : altitude de base des parois (z_base) + hauteur d'étage, sinon hauteurs d'étage cumulées
-        depuis z = 0 (fondations).
+        Niveaux : altitude de base des parois (z_base) + hauteur d'étage, sinon hauteurs d'étage cumulées.
+        Toutes les altitudes, ZFw compris, sont mesurées depuis les fondations (base de l'étage le plus bas).
 
         Args:
             resultants (list): [{"Fw_Ed_ELS": kN, "Fw_Ed_ELU": kN, "XFw": m, "YFw": m, "ZFw": m}, ...].
@@ -621,7 +621,9 @@ class MOB(Batiment):
             for e in order:
                 bases[e] = z
                 z += heights[e]
-        levels = [("Fondations", bases[order[0]])] + [(e, bases[e] + heights[e]) for e in order]
+        # Altitudes relatives aux fondations (base de l'étage le plus bas), comme ZFw.
+        z_f = bases[order[0]]
+        levels = [("Fondations", 0.0)] + [(e, bases[e] - z_f + heights[e]) for e in order]
         acc = {name: [0.0, 0.0, 0.0, 0.0] for name, _ in levels}  # ELS, ELU, ΣF·X, ΣF·Y
 
         def add(name, share, r):
