@@ -834,3 +834,12 @@ class TestMOBMultiEtages:
         Ft_r1 = loads.loc[f"{r1[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value
         expected = max(4.5e3 * 2.5 / 2.4 + Ft_r1 - 0.9 * 20e3 * 2.4 / 2, 0)
         assert np.isclose(loads.loc[f"{rdc[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value, expected)
+
+    def test_charge_permanente_non_comptee_deux_fois(self, mob):
+        rdc = self._floor(mob, "RDC", g_k_lin=6)
+        r1 = self._floor(mob, "R+1", g_k_lin=2)
+        loads = mob.calculate_building_loads({"R+1": {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5}})
+        brut_r1 = 4.5e3 * 2.5 / 2.4
+        assert np.isclose(loads.loc[f"{r1[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value, brut_r1 - 0.9 * 2e3 * 1.2)
+        expected = 4.5e3 * 2.5 / 2.4 + brut_r1 - 0.9 * 6e3 * 1.2
+        assert np.isclose(loads.loc[f"{rdc[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value, expected)

@@ -588,7 +588,8 @@ class MOB(Batiment):
         puis chaque mur reçoit le cisaillement et le soulèvement des murs qu'il porte (vertical_continuity) :
 
         - Fv,Ed = Fv,Ed,propre + Σ ratio · Fv,Ed,sup (ratio = part de recouvrement) ;
-        - Ft,Ed = max(|Fv,Ed| · h / l + Σ Ft,Ed,sup - GAMMA_G_INF · g_k · l / 2, 0).
+        - Ft,Ed = max(Ft,brut - GAMMA_G_INF · g_k · l / 2, 0), Ft,brut = |Fv,Ed| · h / l + Σ Ft,brut,sup
+          (soulèvement brut transmis, car g_k est la charge permanente cumulée au niveau du mur).
 
         Avec continuite_verticale, les murs non continus sur toute la hauteur (ouverture à un étage,
         absence de mur porteur) ne sont pas contreventants. La charge g_k_lin de chaque mur doit inclure
@@ -635,7 +636,10 @@ class MOB(Batiment):
                     F_ELS = delta_own * Kw_SI + tr_ELS.get(wall_name, 0.0)
                     F_ELS_tr_sys += tr_ELS.get(wall_name, 0.0)
                     h = sys_wall["Hauteur du système de mur"]
-                    Ft = abs(Fv) * h / wall["Longueur"] + tr_Ft.get(wall_name, 0) * si.N
+                    # Soulèvement brut transmis vers le bas : g_k_lin est déjà cumulée par étage,
+                    # la retrancher à chaque niveau compterait deux fois les charges supérieures.
+                    Ft_brut = abs(Fv) * h / wall["Longueur"] + tr_Ft.get(wall_name, 0) * si.N
+                    Ft = Ft_brut
                     g_k = wall.get("Charge linéique G")
                     if g_k:
                         Ft = Ft - self.GAMMA_G_INF * g_k * wall["Longueur"] / 2
@@ -650,7 +654,7 @@ class MOB(Batiment):
                     for below, ratio, sign in self._wall_transfers.get(wall_name, []):
                         tr_ELU[below] = tr_ELU.get(below, 0) + sign * ratio * self._val(Fv)
                         tr_ELS[below] = tr_ELS.get(below, 0.0) + sign * ratio * F_ELS
-                        tr_Ft[below] = tr_Ft.get(below, 0) + self._val(Ft)
+                        tr_Ft[below] = tr_Ft.get(below, 0) + self._val(Ft_brut)
                 delta = delta_own + (F_ELS_tr_sys / K_sys if K_sys else 0.0)
                 self.data_sys_walls_loads.loc[sys_name] = [etage, delta * si.m if K_sys else np.nan, F_sys]
         return self.data_walls_loads
