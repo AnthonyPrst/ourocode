@@ -925,3 +925,15 @@ class TestMOBMultiEtages:
         assert mob.data_Kser_walls.loc[f"{rdc[0]}_W1", "Kser mur"] == 0
         after = mob._sys_wall_geometry(rdc[0], mob.data["RDC"][rdc[0]])["walls"]
         assert all(np.allclose(before[w], after[w]) for w in before)
+
+    def test_vent_ascendant_sans_appui_inferieur_signale(self, mob, caplog):
+        rdc = self._floor(mob, "RDC", walls_x=((1.0, 2.4), (10.0, 2.4)))
+        r1 = self._floor(mob, "R+1", walls_x=((1.0, 2.4), (5.0, 2.4)))
+        with caplog.at_level("WARNING"):
+            loads = mob.calculate_building_loads(
+                {"R+1": {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5}}, Fw_up_Ed=9.6, XFw_up=8, YFw_up=5
+            )
+        assert f"vent ascendant du mur {r1[0]}_W2 non descendu" in caplog.text
+        assert mob._wall_supports[f"{r1[0]}_W1"][0][0] == f"{rdc[0]}_W1"
+        w_r1 = mob.data_roof_uplift.loc[f"{r1[0]}_W1", "w,up,Ed"].value
+        assert loads.loc[f"{rdc[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value >= w_r1 * 1.2

@@ -542,6 +542,8 @@ class MOB(Batiment):
                     motif,
                     ", ".join(w for w, _, _ in below_walls) or ("fondations" if i == 0 else ""),
                 ]
+        # Appuis verticaux bruts (vent ascendant), indépendants du statut contreventant des murs inférieurs.
+        self._wall_supports = {w: list(t) for w, t in self._wall_transfers.items()}
         # Les efforts ne descendent que dans des murs contreventants (continus jusqu'aux fondations).
         continuous = set(self.data_continuity.index[self.data_continuity["Continu"].astype(bool)])
         for wall_name, transfers in self._wall_transfers.items() if self.continuite_verticale else ():
@@ -820,9 +822,17 @@ class MOB(Batiment):
                         tr_ELU[below] = tr_ELU.get(below, 0) + sign * ratio * self._val(Fv)
                         tr_ELS[below] = tr_ELS.get(below, 0.0) + sign * ratio * F_ELS
                         tr_Ft[below] = tr_Ft.get(below, 0) + self._val(Ft_brut)
-                        if w_up:
+                    if w_up:
+                        supports = self._wall_supports.get(wall_name, [])
+                        for below, ratio, _sign in supports:
                             l_below = self._val(self.data_walls[below]["Longueur"])
                             tr_w[below] = tr_w.get(below, 0.0) + w_up * self._val(wall["Longueur"]) * ratio / l_below
+                        if not supports and etage != order[0]:
+                            logger.warning(
+                                "MOB : vent ascendant du mur %s non descendu (aucun mur inférieur aligné), "
+                                "vérifier son cheminement jusqu'aux fondations.",
+                                wall_name,
+                            )
                 delta = delta_own + (F_ELS_tr_sys / K_sys if K_sys else 0.0)
                 self.data_sys_walls_loads.loc[sys_name] = [etage, delta * si.m if K_sys else np.nan, F_sys]
         return self.data_walls_loads
