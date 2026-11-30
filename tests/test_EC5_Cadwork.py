@@ -128,6 +128,7 @@ class TestCadworkExport:
         assert sud["alpha_sw"] == 0
         assert sys_walls["Nord"]["alpha_sw"] == 180
         assert sys_walls["Est"]["alpha_sw"] == 90
+        assert sud["z_base"] == 0
         assert sys_walls["Ouest"]["alpha_sw"] == 270
         assert sud["Yg"] == 0 and sys_walls["Est"]["Xg"] == 10
 

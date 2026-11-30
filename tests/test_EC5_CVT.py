@@ -776,11 +776,20 @@ class TestMOBMultiEtages:
             names.append(sys_name)
         return names
 
-    def test_ordre_des_etages(self, mob):
+    def test_ordre_des_etages(self, mob, caplog):
         self._floor(mob, "R+1")
         self._floor(mob, "RDC")
         assert mob._floors_bottom_up() == ["RDC", "R+1"]
         assert mob._floors_bottom_up(["R+1", "RDC"]) == ["R+1", "RDC"]
+        mob.add_sys_wall(h_etage=2.8, h_sys_MOB=2.5, l_sys_MOB=5, etage="Comble")
+        with caplog.at_level("WARNING"):
+            assert mob._floors_bottom_up() == ["R+1", "RDC", "Comble"]
+        assert "ordre des étages indéterminé" in caplog.text
+
+    def test_ordre_des_etages_par_altitude(self, mob):
+        for etage, z in (("Haut", 2.8), ("Bas", 0.0)):
+            mob.add_sys_wall(h_etage=2.8, h_sys_MOB=2.5, l_sys_MOB=5, etage=etage, z_base=z)
+        assert mob._floors_bottom_up() == ["Bas", "Haut"]
 
     def test_cumul_cisaillement_et_soulevement(self, mob):
         rdc = self._floor(mob, "RDC")

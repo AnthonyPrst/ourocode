@@ -412,11 +412,18 @@ class MOB(Batiment):
     # ─── Continuité verticale et descente des efforts ─────────────────────
 
     def _floors_bottom_up(self, floors: list = None) -> list:
-        """Étages MOB du bas vers le haut : ordre donné, sinon RDC/R+x/R-x, sinon ordre de saisie."""
+        """Étages MOB du bas vers le haut : ordre donné, sinon altitude, sinon RDC/R+x/R-x, sinon ordre de saisie."""
         existing = list(self.data.keys())
         if floors:
             ordered = [f for f in floors if f in existing]
             return ordered + [f for f in existing if f not in ordered]
+        altitudes = {}
+        for floor in existing:
+            z = [self._val(s["Altitude"]) for s in self.data[floor].values() if s.get("Altitude") is not None]
+            if z:
+                altitudes[floor] = min(z)
+        if len(altitudes) == len(existing):
+            return sorted(existing, key=lambda f: altitudes[f])
 
         def level(index_floor):
             index, floor = index_floor
@@ -430,6 +437,11 @@ class MOB(Batiment):
 
         if all(level(item)[0] == 0 for item in enumerate(existing)):
             return [f for _, f in sorted(enumerate(existing), key=level)]
+        if len(existing) > 1:
+            logger.warning(
+                "MOB : ordre des étages indéterminé (ni altitude, ni RDC/R+x), ordre de saisie retenu : %s.",
+                existing,
+            )
         return existing
 
     def _plan_walls(self) -> tuple:
@@ -1064,6 +1076,7 @@ class MOB(Batiment):
         Xg: si.m = 0,
         Yg: si.m = 0,
         alpha_sw: float = 0,
+        z_base: si.m = None,
     ) -> str:
         """Ajoute un système de mur à ossature bois (contreventement complet) au niveau d'un étage.
 
@@ -1088,6 +1101,8 @@ class MOB(Batiment):
                 du repère cartésien du calculateur, en m. Defaults to 0.
             alpha_sw (float, optional): Angle d'orientation du système de mur dans le sens trigonométrique
                 (anti-horaire) depuis l'origine, en degrés. Defaults to 0.
+            z_base (float, optional): Altitude de la base du système de mur en m, utilisée pour ordonner
+                les étages (calculate_building_loads). Defaults to None.
 
         Returns:
             str: Nom attribué au système de mur (ex. : "S1", "S2").
@@ -1108,6 +1123,8 @@ class MOB(Batiment):
             sys_wall["Yg"] = Yg * si.m
             sys_wall["alpha_sw"] = alpha_sw
 
+        if z_base is not None:
+            sys_wall["Altitude"] = z_base * si.m
         if Fv_Ed_ELU is not None:
             sys_wall["Fv_Ed_ELU"] = Fv_Ed_ELU * si.kN
         if Fv_Ed_ELS is not None:
@@ -1424,6 +1441,7 @@ class MOB(Batiment):
                 Xg=sys_data["Xg"],
                 Yg=sys_data["Yg"],
                 alpha_sw=sys_data["alpha_sw"],
+                z_base=sys_data.get("z_base"),
             )
             mapping[sys_name] = sys_data.get("name") or str(sys_data.get("cadwork_id"))
             for wall_data in sys_data["walls"]:
