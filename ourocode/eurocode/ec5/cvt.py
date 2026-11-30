@@ -943,11 +943,15 @@ class MOB(Batiment):
         ux, uy = cos(alpha), sin(alpha)
         weights, centers, segments = [], [], {}
         Kw_df = getattr(self, "data_Kser_walls", None)
+        Kw_raw = getattr(self, "_Kser_walls_raw", None)
         for wall_name, wall in sys_wall["Murs"].items():
             x0 = self._val(wall["Position en X"])
             L = self._val(wall["Longueur"])
             segments[wall_name] = (x0, x0 + L)
-            Kw = Kw_df.loc[wall_name, "Kser mur"] if Kw_df is not None and wall_name in Kw_df.index else 0
+            if Kw_raw is not None and wall_name in Kw_raw.index:
+                Kw = Kw_raw[wall_name]
+            else:
+                Kw = Kw_df.loc[wall_name, "Kser mur"] if Kw_df is not None and wall_name in Kw_df.index else 0
             weights.append(self._val(Kw))
             centers.append(x0 + L / 2)
         if not weights or sum(weights) <= 0:
@@ -1810,6 +1814,8 @@ class MOB(Batiment):
                 self.data_Kser_sys_walls.loc[sys_name] = k_sys_wall
 
         self._eff_centers = {}
+        # Raideurs brutes : la géométrie en plan (_sys_wall_geometry) ne doit pas bouger avec les exclusions.
+        self._Kser_walls_raw = self.data_Kser_walls["Kser mur"].copy()
         if self.continuite_verticale:
             self._apply_vertical_continuity()
 

@@ -914,3 +914,14 @@ class TestMOBMultiEtages:
         assert np.isclose(Ft_rdc, 4.5e3 * 2.5 / 2.4 + 4.5e3 * 2.5 / 2.4 + w * 1.2)
         # Pignons sans effort horizontal : seul le vent ascendant descend.
         assert np.isclose(loads.loc[f"{rdc[2]}_W1", "Ft,Ed,i ELU (soulèvement)"].value, w * 1.2)
+
+    def test_geometrie_inchangee_par_exclusion(self, mob):
+        rdc = self._floor(mob, "RDC", walls_x=((1.0, 2.4), (10.0, 2.4)))
+        self._floor(mob, "R+1", walls_x=((5.0, 2.4), (10.0, 2.4)))
+        mob.continuite_verticale = False
+        mob.get_Kser_wall()
+        before = mob._sys_wall_geometry(rdc[0], mob.data["RDC"][rdc[0]])["walls"]
+        mob.calculate_building_loads({"R+1": {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5}})
+        assert mob.data_Kser_walls.loc[f"{rdc[0]}_W1", "Kser mur"] == 0
+        after = mob._sys_wall_geometry(rdc[0], mob.data["RDC"][rdc[0]])["walls"]
+        assert all(np.allclose(before[w], after[w]) for w in before)
