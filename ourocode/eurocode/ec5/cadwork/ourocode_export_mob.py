@@ -262,6 +262,7 @@ def build_mob_export(
                 "Xg": _round(Xg / 1000),
                 "Yg": _round(Yg / 1000),
                 "alpha_sw": _round(math.degrees(math.atan2(f["u"][1], f["u"][0])) % 360, 2),
+                "z_base": _round(f["z"][0] / 1000),
                 "walls": sub_walls,
             }
         )

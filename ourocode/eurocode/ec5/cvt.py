@@ -21,6 +21,8 @@ class MOB(Batiment):
     CRITERE_ELS = 200
     RATIO_KU_KSER = 2 / 3  # Ku = 2/3 Kser, EN 1995-1-1 §2.2.2(1)b
     GAMMA_G_INF = 0.9  # charge permanente favorable, équilibre statique EQU (EN 1990 tab. A1.2(A))
+    RECOUVREMENT_MIN = 0.5  # recouvrement vertical minimal entre murs superposés (part du mur le plus court)
+    TOL_ALIGNEMENT = 0.2  # écart maximal en m entre les axes de deux murs superposés
     POSITION_PANEL = ("Extérieur", "Intérieur")
     COEFF_DOUBLE_PANEL = {
         "Non": 1,
@@ -60,6 +62,8 @@ class MOB(Batiment):
         self._data_connecteurs = {}
         self._data_concrete = {}
         self._list_on_top_of = []
+        self.continuite_verticale = False
+        self._eff_centers = {}
         self._setup_MOB()
 
     def _setup_MOB(self):
@@ -99,8 +103,15 @@ class MOB(Batiment):
 
     @classmethod
     def _ratio_percent(cls, action, resistance) -> float:
-        """Taux action/résistance en %, infini si la résistance est nulle."""
+        """Taux action/résistance en %, infini si la résistance est nulle.
+
+        Un élément sans raideur ni résistance (ex. trumeau trop élancé) n'attire aucun effort
+        dans la répartition par raideur : son taux est nul et non infini. Un effort non calculé
+        (NaN, étage non résolu) reste infini pour ne pas masquer une vérification manquante.
+        """
         if cls._val(resistance) == 0:
+            if abs(cls._val(action)) < 1e-9:
+                return 0.0
             return float("inf")
         return round(abs(action * 100 / resistance), 2)
 
@@ -291,12 +302,15 @@ class MOB(Batiment):
         for sys_name, sys_wall in self.data.get(etage, {}).items():
             K = self._val(Ks.loc[sys_name, "Kser système de mur"])
             if K > 0:
+                Xg, Yg = self._eff_centers.get(
+                    sys_name, (self._val(sys_wall.get("Xg", 0)), self._val(sys_wall.get("Yg", 0)))
+                )
                 elements.append(
                     (
                         "MOB",
                         sys_name,
-                        self._val(sys_wall.get("Xg", 0)),
-                        self._val(sys_wall.get("Yg", 0)),
+                        Xg,
+                        Yg,
                         radians(sys_wall.get("alpha_sw", 0)),
                         K,
                         K * self.RATIO_KU_KSER,
@@ -369,7 +383,8 @@ class MOB(Batiment):
             Ksw = Ks.loc[name, "Kser système de mur"]
             for wall_name, wall in self.data[etage][name]["Murs"].items():
                 Kw = self.data_Kser_walls.loc[wall_name, "Kser mur"]
-                Fv_wall = Fv_ELU * Kw / Ksw
+                # Un système sans raideur n'attire aucun effort (évite 0/0 = NaN).
+                Fv_wall = Fv_ELU * Kw / Ksw if self._val(Ksw) else 0 * si.N
                 self.data_walls_loads.loc[wall_name, "Étage"] = etage
                 self.data_walls_loads.loc[wall_name, "Fv,Ed,i ELU"] = Fv_wall
                 # traction dans le montant d'extrémité
@@ -380,7 +395,9 @@ class MOB(Batiment):
                         continue
                     Kp = self.data_Kser_panels.loc[panel_name, "Kser,p unit."]
                     self.data_panels_loads.loc[panel_name, "Étage"] = etage
-                    self.data_panels_loads.loc[panel_name, "Fv,Ed,i ELU"] = Fv_wall * Kp / Kw
+                    self.data_panels_loads.loc[panel_name, "Fv,Ed,i ELU"] = (
+                        Fv_wall * Kp / Kw if self._val(Kw) else 0 * si.N
+                    )
 
         active_sys = {name for kind, name, *_ in elements if kind == "MOB"}
         for sys_name, sys_wall in self.data.get(etage, {}).items():
@@ -391,6 +408,441 @@ class MOB(Batiment):
                 self.data_walls_loads.loc[wall_name] = [etage, 0 * si.N, 0 * si.N]
 
         return self.data_sys_walls_loads
+
+    # ─── Continuité verticale et descente des efforts ─────────────────────
+
+    def _floors_bottom_up(self, floors: list = None) -> list:
+        """Étages MOB du bas vers le haut : ordre donné, sinon altitude, sinon RDC/R+x/R-x, sinon ordre de saisie."""
+        existing = list(self.data.keys())
+        if floors:
+            ordered = [f for f in floors if f in existing]
+            return ordered + [f for f in existing if f not in ordered]
+        altitudes = {}
+        for floor in existing:
+            z = [self._val(s["Altitude"]) for s in self.data[floor].values() if s.get("Altitude") is not None]
+            if z:
+                altitudes[floor] = min(z)
+        if len(altitudes) == len(existing):
+            return sorted(existing, key=lambda f: altitudes[f])
+
+        def level(index_floor):
+            index, floor = index_floor
+            match = re.search(r"(?<![A-Za-z0-9])(RDC|R([+-])(\d+))(?![A-Za-z0-9])", str(floor), flags=re.IGNORECASE)
+            if not match:
+                return (1, index, 0)
+            if match.group(1).upper() == "RDC":
+                return (0, 0, index)
+            n = int(match.group(3))
+            return (0, n if match.group(2) == "+" else -n, index)
+
+        if all(level(item)[0] == 0 for item in enumerate(existing)):
+            return [f for _, f in sorted(enumerate(existing), key=level)]
+        if len(existing) > 1:
+            logger.warning(
+                "MOB : ordre des étages indéterminé (ni altitude, ni RDC/R+x), ordre de saisie retenu : %s.",
+                existing,
+            )
+        return existing
+
+    def _plan_walls(self) -> tuple:
+        """Segments en plan des murs et des systèmes de mur (repère global, m), avec la raideur brute."""
+        walls, systems = {}, {}
+        for etage, sys in self.data.items():
+            for sys_name, sys_wall in sys.items():
+                geo = self._sys_wall_geometry(sys_name, sys_wall)
+                alpha = radians(sys_wall.get("alpha_sw", 0))
+                systems[sys_name] = (etage, alpha, geo["to_global"](0), geo["to_global"](geo["length"]))
+                for wall_name, (p0, p1) in geo["walls"].items():
+                    walls[wall_name] = (etage, alpha, p0, p1, sys_name)
+        return walls, systems
+
+    def _overlap(self, seg_a: tuple, seg_b: tuple) -> tuple:
+        """Recouvrement (m) et sens relatif (+1/-1) de deux segments en plan alignés, (0, 1) sinon."""
+        alpha_a, a0, a1 = seg_a
+        alpha_b, b0, b1 = seg_b
+        if abs(sin(alpha_a - alpha_b)) > 0.05:
+            return 0.0, 1
+        ux, uy = cos(alpha_a), sin(alpha_a)
+        mid = ((b0[0] + b1[0]) / 2, (b0[1] + b1[1]) / 2)
+        if abs((mid[0] - a0[0]) * uy - (mid[1] - a0[1]) * ux) > self.TOL_ALIGNEMENT:
+            return 0.0, 1
+
+        def t(p):
+            return (p[0] - a0[0]) * ux + (p[1] - a0[1]) * uy
+
+        ta = sorted((t(a0), t(a1)))
+        tb = sorted((t(b0), t(b1)))
+        return max(0.0, min(ta[1], tb[1]) - max(ta[0], tb[0])), (1 if cos(alpha_a - alpha_b) > 0 else -1)
+
+    def vertical_continuity(self, floors: list | None = None) -> "pd.DataFrame":
+        """Analyse la continuité verticale des murs MOB et la descente des efforts vers les fondations.
+
+        Un mur n'est contreventant que s'il est continu sur toute la hauteur du bâtiment :
+
+        - à chaque étage inférieur, un mur aligné le recouvre (au moins RECOUVREMENT_MIN du plus court) ;
+        - à chaque étage supérieur où la paroi se prolonge au droit du mur, un mur le recouvre aussi :
+          une ouverture à un étage interrompt la file de contreventement sur toute la hauteur.
+
+        Le cisaillement et le soulèvement d'un mur sont transmis au(x) mur(s) recouvert(s) de l'étage inférieur.
+
+        Args:
+            floors (list, optional): Étages du bas vers le haut. Par défaut RDC, R+1… ou l'ordre de saisie.
+
+        Returns:
+            pd.DataFrame: Tableau data_continuity indexé par mur, colonnes
+                ["Étage", "Continu", "Motif", "Murs inférieurs"].
+        """
+        if not hasattr(self, "data_Kser_walls"):
+            flag, self.continuite_verticale = self.continuite_verticale, False
+            self.get_Kser_wall()
+            self.continuite_verticale = flag
+        order = self._floors_bottom_up(floors)
+        walls, systems = self._plan_walls()
+        by_floor = {e: [w for w, v in walls.items() if v[0] == e] for e in order}
+        lengths = {w: self._val(self.data_walls[w]["Longueur"]) for w in walls}
+
+        def covering(wall_name, etage):
+            _, alpha, p0, p1, _ = walls[wall_name]
+            out = []
+            for other in by_floor.get(etage, []):
+                _o_etage, o_alpha, o0, o1, _ = walls[other]
+                overlap, sign = self._overlap((alpha, p0, p1), (o_alpha, o0, o1))
+                if overlap >= self.RECOUVREMENT_MIN * min(lengths[wall_name], lengths[other]) - 1e-9:
+                    out.append((other, overlap, sign))
+            return out
+
+        def paroi_above(wall_name, etage):
+            _, alpha, p0, p1, _ = walls[wall_name]
+            return any(
+                s_etage == etage and self._overlap((s_alpha, s0, s1), (alpha, p0, p1))[0] > 1e-6
+                for s_etage, s_alpha, s0, s1 in systems.values()
+            )
+
+        self.data_continuity = pd.DataFrame(columns=["Étage", "Continu", "Motif", "Murs inférieurs"], dtype=object)
+        self.data_continuity.index.name = "Mur"
+        self._wall_transfers = {}
+        for i, etage in enumerate(order):
+            for wall_name in by_floor[etage]:
+                motif = ""
+                for below in order[:i]:
+                    if not covering(wall_name, below):
+                        motif = f"aucun mur porteur à l'étage {below}"
+                        break
+                if not motif:
+                    for above in order[i + 1 :]:
+                        if paroi_above(wall_name, above) and not covering(wall_name, above):
+                            motif = f"ouverture au-dessus à l'étage {above}"
+                            break
+                below_walls = covering(wall_name, order[i - 1]) if i > 0 else []
+                total = sum(o for _, o, _ in below_walls)
+                self._wall_transfers[wall_name] = [(w, o / total, sg) for w, o, sg in below_walls] if total else []
+                self.data_continuity.loc[wall_name] = [
+                    etage,
+                    not motif,
+                    motif,
+                    ", ".join(w for w, _, _ in below_walls) or ("fondations" if i == 0 else ""),
+                ]
+        # Appuis verticaux bruts (vent ascendant), indépendants du statut contreventant des murs inférieurs.
+        self._wall_supports = {w: list(t) for w, t in self._wall_transfers.items()}
+        # Les efforts ne descendent que dans des murs contreventants (continus jusqu'aux fondations).
+        continuous = set(self.data_continuity.index[self.data_continuity["Continu"].astype(bool)])
+        for wall_name, transfers in self._wall_transfers.items() if self.continuite_verticale else ():
+            kept = [(w, r, sg) for w, r, sg in transfers if w in continuous]
+            total = sum(r for _, r, _ in kept)
+            self._wall_transfers[wall_name] = [(w, r / total, sg) for w, r, sg in kept] if total else []
+        for wall_name, row in self.data_continuity.iterrows():
+            if not row["Continu"]:
+                logger.warning("MOB : mur %s non contreventant (%s).", wall_name, row["Motif"])
+        return self.data_continuity
+
+    def _apply_vertical_continuity(self):
+        """Annule la raideur des murs discontinus et recentre les systèmes sur les murs conservés."""
+        self.vertical_continuity(getattr(self, "_floors_order", None))
+        excluded = set(self.data_continuity.index[~self.data_continuity["Continu"].astype(bool)])
+        for sys in self.data.values():
+            for sys_name, sys_wall in sys.items():
+                names = list(sys_wall["Murs"])
+                if not excluded.intersection(names):
+                    continue
+                geo = self._sys_wall_geometry(sys_name, sys_wall)
+                for wall_name in excluded.intersection(names):
+                    self.data_Kser_walls.loc[wall_name, "Kser mur"] = 0 * self.data_Kser_walls.loc[wall_name, "Kser mur"]
+                    self.data_Kser_walls.loc[wall_name, "Coeff. équivalence"] = 0
+                kept = [w for w in names if w not in excluded]
+                self.data_Kser_sys_walls.loc[sys_name, "Kser système de mur"] = sum(
+                    (self.data_Kser_walls.loc[w, "Kser mur"] for w in kept), 0
+                )
+                self.data_Kser_sys_walls.loc[sys_name, "Coeff. équivalence"] = sum(
+                    (self.data_Kser_walls.loc[w, "Coeff. équivalence"] for w in kept), 0
+                )
+                weights = [self._val(self.data_Kser_walls.loc[w, "Kser mur"]) for w in kept]
+                if sum(weights) > 0:
+                    mids = [
+                        ((geo["walls"][w][0][0] + geo["walls"][w][1][0]) / 2,
+                         (geo["walls"][w][0][1] + geo["walls"][w][1][1]) / 2)
+                        for w in kept
+                    ]
+                    self._eff_centers[sys_name] = (
+                        float(np.average([m[0] for m in mids], weights=weights)),
+                        float(np.average([m[1] for m in mids], weights=weights)),
+                    )
+
+    def distribute_wind_loads(self, resultants: list, floors: list | None = None) -> dict:
+        """Répartit des résultantes de vent horizontales (par zone) sur les planchers.
+
+        Chaque résultante d'altitude ZFw est partagée entre les deux niveaux qui l'encadrent par la règle
+        du levier (façade portant entre planchers comme une poutre sur deux appuis) : pour une pression
+        uniforme, la moitié basse du RDC est reprise directement par les fondations. Au-dessus du dernier
+        plancher (toiture), la résultante revient au dernier plancher. Le plancher haut de l'étage i
+        est porté par les murs de l'étage i.
+
+        Niveaux : altitude de base des parois (z_base) + hauteur d'étage, sinon hauteurs d'étage cumulées.
+        Toutes les altitudes, ZFw compris, sont mesurées depuis les fondations (base de l'étage le plus bas).
+
+        Args:
+            resultants (list): [{"Fw_Ed_ELS": kN, "Fw_Ed_ELU": kN, "XFw": m, "YFw": m, "ZFw": m}, ...].
+            floors (list, optional): Étages du bas vers le haut (voir calculate_building_loads).
+
+        Returns:
+            dict: {etage: {"Fw_Ed_ELS", "Fw_Ed_ELU", "XFw", "YFw"}} pour calculate_building_loads.
+                Le détail par niveau (fondations incluses) est dans data_wind_levels.
+        """
+        order = self._floors_bottom_up(floors)
+        if not order:
+            raise ValueError("Aucun étage MOB pour répartir les efforts de vent.")
+        heights = {e: max(self._val(s["Hauteur étage"]) for s in self.data[e].values()) for e in order}
+        bases = {}
+        for e in order:
+            z = [self._val(s["Altitude"]) for s in self.data[e].values() if s.get("Altitude") is not None]
+            if z:
+                bases[e] = min(z)
+        if len(bases) != len(order):
+            z, bases = 0.0, {}
+            for e in order:
+                bases[e] = z
+                z += heights[e]
+        # Altitudes relatives aux fondations (base de l'étage le plus bas), comme ZFw.
+        z_f = bases[order[0]]
+        levels = [("Fondations", 0.0)] + [(e, bases[e] - z_f + heights[e]) for e in order]
+        acc = {name: [0.0, 0.0, 0.0, 0.0] for name, _ in levels}  # ELS, ELU, ΣF·X, ΣF·Y
+
+        def add(name, share, r):
+            F_ELS, F_ELU = float(r.get("Fw_Ed_ELS") or 0) * share, float(r.get("Fw_Ed_ELU") or 0) * share
+            w = F_ELU or F_ELS
+            a = acc[name]
+            a[0] += F_ELS
+            a[1] += F_ELU
+            a[2] += w * float(r.get("XFw") or 0)
+            a[3] += w * float(r.get("YFw") or 0)
+
+        for r in resultants:
+            z = float(r.get("ZFw") or 0)
+            if z >= levels[-1][1]:
+                add(levels[-1][0], 1.0, r)
+                continue
+            if z <= levels[0][1]:
+                add(levels[0][0], 1.0, r)
+                continue
+            for (n0, z0), (n1, z1) in zip(levels, levels[1:]):
+                if z0 <= z < z1:
+                    up = (z - z0) / (z1 - z0)
+                    add(n0, 1 - up, r)
+                    add(n1, up, r)
+                    break
+
+        self.data_wind_levels = pd.DataFrame(columns=["z niveau", "Fw,Ed ELS", "Fw,Ed ELU", "XFw", "YFw"], dtype=object)
+        self.data_wind_levels.index.name = "Niveau"
+        efforts = {}
+        for name, z in levels:
+            F_ELS, F_ELU, mx, my = acc[name]
+            w = F_ELU or F_ELS
+            X, Y = (mx / w, my / w) if w else (0.0, 0.0)
+            self.data_wind_levels.loc[name] = [
+                round(z, 3) * si.m, F_ELS * si.kN, F_ELU * si.kN, round(X, 3) * si.m, round(Y, 3) * si.m
+            ]
+            if name != "Fondations" and (F_ELS or F_ELU):
+                efforts[name] = {"Fw_Ed_ELS": F_ELS, "Fw_Ed_ELU": F_ELU, "XFw": X, "YFw": Y}
+        return efforts
+
+    def distribute_roof_uplift(
+        self, Fw_up_Ed: si.kN, XFw_up: si.m = 0, YFw_up: si.m = 0, etage: str | None = None
+    ) -> "pd.DataFrame":
+        """Répartit l'effort de vent vertical ascendant de toiture (Fw↕, ELU) sur les murs du dernier étage.
+
+        Répartition en plaque rigide : charge linéique w = a + b·(x − x̄) + c·(y − ȳ) sur les murs en plan,
+        dont la résultante vaut Fw_up_Ed et passe par (XFw_up, YFw_up). Une valeur négative (charge
+        descendante) est ramenée à 0, ce qui va dans le sens de la sécurité.
+
+        Args:
+            Fw_up_Ed (float): Effort de vent vertical ascendant de calcul (ELU) en kN.
+            XFw_up (float): Abscisse du point d'application en m. Defaults to 0.
+            YFw_up (float): Ordonnée du point d'application en m. Defaults to 0.
+            etage (str, optional): Étage portant la toiture. Defaults to l'étage le plus haut.
+
+        Returns:
+            pd.DataFrame: data_roof_uplift indexé par mur, colonnes ["Étage", "w,up,Ed", "Δw,up,Ed"] (kN/m) :
+                charge moyenne et écart entre extrémités. L'ancrage le plus chargé reprend
+                l·(w/2 + Δw/12) (réaction d'une charge trapézoïdale).
+        """
+        if not hasattr(self, "data_Kser_walls"):
+            self.get_Kser_wall()
+        order = self._floors_bottom_up(getattr(self, "_floors_order", None))
+        etage = etage or order[-1]
+        walls, _ = self._plan_walls()
+        segs = {w: (p0, p1) for w, (e, _a, p0, p1, _s) in walls.items() if e == etage}
+        self.data_roof_uplift = pd.DataFrame(columns=["Étage", "w,up,Ed", "Δw,up,Ed"], dtype=object)
+        self.data_roof_uplift.index.name = "Mur"
+        L = {w: ((p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2) ** 0.5 for w, (p0, p1) in segs.items()}
+        total = sum(L.values())
+        if not segs or not total or not Fw_up_Ed:
+            return self.data_roof_uplift
+        mid = {w: ((p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2) for w, (p0, p1) in segs.items()}
+        xb = sum(L[w] * mid[w][0] for w in segs) / total
+        yb = sum(L[w] * mid[w][1] for w in segs) / total
+        Ixx = Iyy = Ixy = 0.0
+        for w, (p0, p1) in segs.items():
+            dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+            ex, ey = mid[w][0] - xb, mid[w][1] - yb
+            Ixx += L[w] * (ex**2 + dx**2 / 12)
+            Iyy += L[w] * (ey**2 + dy**2 / 12)
+            Ixy += L[w] * (ex * ey + dx * dy / 12)
+        F = float(Fw_up_Ed)
+        b, c = np.linalg.pinv(np.array([[Ixx, Ixy], [Ixy, Iyy]])) @ np.array([F * (XFw_up - xb), F * (YFw_up - yb)])
+        a = F / total
+        for w, (p0, p1) in segs.items():
+            # Valeurs aux extrémités du mur (charge linéaire le long du mur), ramenées à 0 si descendantes.
+            w0 = max(float(a + b * (p0[0] - xb) + c * (p0[1] - yb)), 0.0)
+            w1 = max(float(a + b * (p1[0] - xb) + c * (p1[1] - yb)), 0.0)
+            self.data_roof_uplift.loc[w] = [etage, (w0 + w1) / 2 * si.kN / si.m, abs(w1 - w0) * si.kN / si.m]
+        return self.data_roof_uplift
+
+    def calculate_building_loads(
+        self,
+        efforts: dict | list,
+        alpha_Fw: float = 0,
+        e_acc: si.m = 0,
+        floors: list | None = None,
+        continuite_verticale: bool = True,
+        Fw_up_Ed: si.kN = 0,
+        XFw_up: si.m = 0,
+        YFw_up: si.m = 0,
+    ) -> "pd.DataFrame":
+        """Calcule les efforts de tous les étages avec descente des charges jusqu'aux fondations.
+
+        Les étages sont traités du haut vers le bas. À chaque étage, l'effort horizontal propre au niveau
+        (efforts[etage]) est réparti par calculate_loads_and_deformations entre les murs contreventants,
+        puis chaque mur reçoit le cisaillement et le soulèvement des murs qu'il porte (vertical_continuity) :
+
+        - Fv,Ed = Fv,Ed,propre + Σ ratio · Fv,Ed,sup (ratio = part de recouvrement) ;
+        - Ft,Ed = max(Ft,brut - GAMMA_G_INF · g_k · l / 2, 0), Ft,brut = |Fv,Ed| · h / l + Σ Ft,brut,sup
+          (soulèvement brut transmis, car g_k est la charge permanente cumulée au niveau du mur).
+
+        Avec continuite_verticale, les murs non continus sur toute la hauteur (ouverture à un étage,
+        absence de mur porteur) ne sont pas contreventants. La charge g_k_lin de chaque mur doit inclure
+        les charges permanentes descendant des étages supérieurs.
+
+        Args:
+            efforts (dict | list): {etage: {"Fw_Ed_ELS": kN, "Fw_Ed_ELU": kN, "XFw": m, "YFw": m}}, effort
+                horizontal appliqué au niveau de chaque étage (non cumulé), un étage absent ne recevant que les
+                efforts des étages supérieurs ; ou liste de résultantes par zone avec leur altitude "ZFw" (m),
+                réparties sur les planchers par distribute_wind_loads.
+            alpha_Fw (float): Angle des efforts en degrés (sens trigonométrique). Defaults to 0.
+            e_acc (float): Excentricité accidentelle en m (voir calculate_loads_and_deformations). L'enveloppe
+                étant retenue à chaque étage, les efforts propres et transmis sont cumulés en valeur absolue.
+                Defaults to 0.
+            floors (list, optional): Étages du bas vers le haut. Par défaut RDC, R+1… ou l'ordre de saisie.
+            continuite_verticale (bool): Exclut les murs discontinus sur la hauteur. Defaults to True.
+            Fw_up_Ed (float): Vent vertical ascendant de toiture Fw↕ de calcul (ELU) en kN, réparti sur les
+                murs du dernier étage par distribute_roof_uplift puis descendu de mur en mur jusqu'aux
+                fondations (charge linéique ascendante w, Ft,Ed += w·l/2). Defaults to 0.
+            XFw_up (float): Abscisse du point d'application de Fw↕ en m. Defaults to 0.
+            YFw_up (float): Ordonnée du point d'application de Fw↕ en m. Defaults to 0.
+
+        Returns:
+            pd.DataFrame: data_walls_loads, avec les efforts cumulés de chaque mur.
+        """
+        if isinstance(efforts, (list, tuple)):
+            efforts = self.distribute_wind_loads(list(efforts), floors)
+        self.continuite_verticale = continuite_verticale
+        self._floors_order = floors
+        order = self._floors_bottom_up(floors)
+        Ks = self.get_Kser_wall()
+        if not hasattr(self, "data_continuity") or not continuite_verticale:
+            self.vertical_continuity(floors)
+        self._init_loads_frames()
+        tr_ELU, tr_ELS, tr_Ft, tr_w = {}, {}, {}, {}
+        if Fw_up_Ed:
+            for wall_name, row in self.distribute_roof_uplift(Fw_up_Ed, XFw_up, YFw_up, order[-1]).iterrows():
+                # Charge uniforme équivalente à la réaction de l'extrémité la plus chargée : w + Δw/6.
+                tr_w[wall_name] = self._val(row["w,up,Ed"]) + self._val(row["Δw,up,Ed"]) / 6  # N/m
+        elif hasattr(self, "data_roof_uplift"):
+            del self.data_roof_uplift
+        for etage in reversed(order):
+            eff = dict(efforts.get(etage) or {})
+            if eff.get("Fw_Ed_ELS"):
+                self.calculate_loads_and_deformations(etage=etage, alpha_Fw=alpha_Fw, e_acc=e_acc, **eff)
+            for sys_name, sys_wall in self.data[etage].items():
+                K_sys = self._val(Ks.loc[sys_name, "Kser système de mur"])
+                if eff.get("Fw_Ed_ELS") and sys_name in self.data_sys_walls_loads.index:
+                    delta_own = self._val(self.data_sys_walls_loads.loc[sys_name, "delta,v,Ed,i ELS"])
+                else:
+                    delta_own = 0.0
+                delta_own = 0.0 if np.isnan(delta_own) else delta_own
+                F_sys, F_ELS_tr_sys = 0 * si.N, 0.0
+                for wall_name, wall in sys_wall["Murs"].items():
+                    Kw = self.data_Kser_walls.loc[wall_name, "Kser mur"]
+                    Kw_SI = self._val(Kw)
+                    own = self.data_walls_loads.loc[wall_name, "Fv,Ed,i ELU"] if eff.get("Fw_Ed_ELS") else None
+                    own = 0 * si.N if own is None or np.isnan(self._val(own)) else own
+                    tr = tr_ELU.get(wall_name, 0)
+                    F_ELS = delta_own * Kw_SI + tr_ELS.get(wall_name, 0.0)
+                    if e_acc:
+                        # Enveloppe ±e_acc retenue séparément à chaque étage : les pics de signes
+                        # opposés ne doivent pas se compenser, on cumule les valeurs absolues.
+                        sgn = 1 if (self._val(own) or tr) >= 0 else -1
+                        Fv = sgn * (abs(self._val(own)) + abs(tr)) * si.N
+                        own_ELS = delta_own * Kw_SI
+                        sgn_ELS = 1 if (own_ELS or tr_ELS.get(wall_name, 0.0)) >= 0 else -1
+                        F_ELS = sgn_ELS * (abs(own_ELS) + abs(tr_ELS.get(wall_name, 0.0)))
+                    else:
+                        Fv = own + tr * si.N
+                    F_ELS_tr_sys += tr_ELS.get(wall_name, 0.0)
+                    h = sys_wall["Hauteur du système de mur"]
+                    # Soulèvement brut transmis vers le bas : g_k_lin est déjà cumulée par étage,
+                    # la retrancher à chaque niveau compterait deux fois les charges supérieures.
+                    Ft_brut = abs(Fv) * h / wall["Longueur"] + tr_Ft.get(wall_name, 0) * si.N
+                    Ft = Ft_brut
+                    if wall.get("Charge linéique G") or wall.get("Charge linéique vent ascendante"):
+                        Ft = Ft - self._vertical_line_relief(wall)
+                    w_up = tr_w.get(wall_name, 0.0)  # vent ascendant de toiture transmis, N/m
+                    if w_up:
+                        Ft = Ft + w_up * wall["Longueur"] / 2 * si.N / si.m
+                    Ft = Ft if self._val(Ft) > 0 else 0 * si.N
+                    self.data_walls_loads.loc[wall_name] = [etage, Fv, Ft]
+                    for panel_name, panel in wall["Panneaux"].items():
+                        if not panel["Contreventement"]:
+                            continue
+                        Kp = self.data_Kser_panels.loc[panel_name, "Kser,p unit."]
+                        self.data_panels_loads.loc[panel_name] = [etage, Fv * Kp / Kw if self._val(Kw) else 0 * si.N]
+                    F_sys = F_sys + Fv
+                    for below, ratio, sign in self._wall_transfers.get(wall_name, []):
+                        tr_ELU[below] = tr_ELU.get(below, 0) + sign * ratio * self._val(Fv)
+                        tr_ELS[below] = tr_ELS.get(below, 0.0) + sign * ratio * F_ELS
+                        tr_Ft[below] = tr_Ft.get(below, 0) + self._val(Ft_brut)
+                    if w_up:
+                        supports = self._wall_supports.get(wall_name, [])
+                        for below, ratio, _sign in supports:
+                            l_below = self._val(self.data_walls[below]["Longueur"])
+                            tr_w[below] = tr_w.get(below, 0.0) + w_up * self._val(wall["Longueur"]) * ratio / l_below
+                        if not supports and etage != order[0]:
+                            logger.warning(
+                                "MOB : vent ascendant du mur %s non descendu (aucun mur inférieur aligné), "
+                                "vérifier son cheminement jusqu'aux fondations.",
+                                wall_name,
+                            )
+                delta = delta_own + (F_ELS_tr_sys / K_sys if K_sys else 0.0)
+                self.data_sys_walls_loads.loc[sys_name] = [etage, delta * si.m if K_sys else np.nan, F_sys]
+        return self.data_walls_loads
 
     def synthese_torsion(self) -> "pd.DataFrame":
         """Retourne la synthèse de torsion par étage (après calculate_loads_and_deformations).
@@ -508,11 +960,15 @@ class MOB(Batiment):
         ux, uy = cos(alpha), sin(alpha)
         weights, centers, segments = [], [], {}
         Kw_df = getattr(self, "data_Kser_walls", None)
+        Kw_raw = getattr(self, "_Kser_walls_raw", None)
         for wall_name, wall in sys_wall["Murs"].items():
             x0 = self._val(wall["Position en X"])
             L = self._val(wall["Longueur"])
             segments[wall_name] = (x0, x0 + L)
-            Kw = Kw_df.loc[wall_name, "Kser mur"] if Kw_df is not None and wall_name in Kw_df.index else 0
+            if Kw_raw is not None and wall_name in Kw_raw.index:
+                Kw = Kw_raw[wall_name]
+            else:
+                Kw = Kw_df.loc[wall_name, "Kser mur"] if Kw_df is not None and wall_name in Kw_df.index else 0
             weights.append(self._val(Kw))
             centers.append(x0 + L / 2)
         if not weights or sum(weights) <= 0:
@@ -787,6 +1243,7 @@ class MOB(Batiment):
         Xg: si.m = 0,
         Yg: si.m = 0,
         alpha_sw: float = 0,
+        z_base: si.m = None,
     ) -> str:
         """Ajoute un système de mur à ossature bois (contreventement complet) au niveau d'un étage.
 
@@ -811,6 +1268,8 @@ class MOB(Batiment):
                 du repère cartésien du calculateur, en m. Defaults to 0.
             alpha_sw (float, optional): Angle d'orientation du système de mur dans le sens trigonométrique
                 (anti-horaire) depuis l'origine, en degrés. Defaults to 0.
+            z_base (float, optional): Altitude de la base du système de mur en m, utilisée pour ordonner
+                les étages (calculate_building_loads). Defaults to None.
 
         Returns:
             str: Nom attribué au système de mur (ex. : "S1", "S2").
@@ -831,6 +1290,8 @@ class MOB(Batiment):
             sys_wall["Yg"] = Yg * si.m
             sys_wall["alpha_sw"] = alpha_sw
 
+        if z_base is not None:
+            sys_wall["Altitude"] = z_base * si.m
         if Fv_Ed_ELU is not None:
             sys_wall["Fv_Ed_ELU"] = Fv_Ed_ELU * si.kN
         if Fv_Ed_ELS is not None:
@@ -855,6 +1316,7 @@ class MOB(Batiment):
         Kser_ext: si.N / si.mm = None,
         Kser_int: si.N / si.mm = None,
         g_k_lin: si.kN / si.m = 0,
+        w_up_lin: si.kN / si.m = 0,
     ) -> str:
         """Ajoute un mur contreventant interne à un système de mur à ossature bois.
 
@@ -887,6 +1349,9 @@ class MOB(Batiment):
             g_k_lin (float, optional): Charge linéique permanente caractéristique descendant sur le mur
                 (toiture, plancher, poids propre), en kN/m. Stabilisante, elle réduit l'effort de
                 soulèvement : F_t,Ed = F_v,Ed·h/l − GAMMA_G_INF·g_k·l/2. Defaults to 0.
+            w_up_lin (float, optional): Charge linéique ascendante de vent de calcul (ELU) sur le mur, en kN/m
+                (dépression de toiture, Fw↕ réparti sur les murs porteurs). Elle s'ajoute au soulèvement :
+                F_t,Ed = max(F_v,Ed·h/l + (w_up − GAMMA_G_INF·g_k)·l/2, 0). Defaults to 0.
 
         Returns:
             str: Nom attribué au mur (ex. : "S1_W1", "S1_W2").
@@ -906,6 +1371,8 @@ class MOB(Batiment):
         wall = {"Position en X": position * si.m, "Longueur": l_MOB * si.m, "Panneaux": {}}
         if g_k_lin:
             wall["Charge linéique G"] = g_k_lin * si.kN / si.m
+        if w_up_lin:
+            wall["Charge linéique vent ascendante"] = w_up_lin * si.kN / si.m
 
         if couturage_ext_rive:
             wall["Couturage ext. rive"] = couturage_ext_rive * si.mm
@@ -1074,6 +1541,8 @@ class MOB(Batiment):
         Ff_Rk_int: si.N = None,
         Kser_ext: si.N / si.mm = None,
         Kser_int: si.N / si.mm = None,
+        g_k_lin: si.kN / si.m = 0,
+        w_up_lin: si.kN / si.m = 0,
     ) -> dict:
         """Importe les MOB exportés depuis Cadwork 3D et régénère add_sys_wall / add_wall_to_sys / add_panel_to_wall.
 
@@ -1099,6 +1568,11 @@ class MOB(Batiment):
             Ff_Rk_int (float, optional): Surcharge de Ff,Rk du connecteur intérieur en N (voir add_wall_to_sys).
             Kser_ext (float, optional): Surcharge de Kser du connecteur extérieur en N/mm (voir add_wall_to_sys).
             Kser_int (float, optional): Surcharge de Kser du connecteur intérieur en N/mm (voir add_wall_to_sys).
+            g_k_lin (float, optional): Charge linéique permanente caractéristique stabilisante en kN/m appliquée
+                aux murs importés (voir add_wall_to_sys). Une clé "g_k_lin" d'une paroi du JSON la remplace
+                pour cette paroi. Defaults to 0.
+            w_up_lin (float, optional): Charge linéique ascendante de vent ELU en kN/m appliquée aux murs
+                importés (voir add_wall_to_sys). Une clé "w_up_lin" d'une paroi du JSON la remplace. Defaults to 0.
 
         Returns:
             dict: Correspondance {nom du système de mur ourocode: nom de la paroi Cadwork}.
@@ -1125,6 +1599,18 @@ class MOB(Batiment):
                         f"mais aucun connecteur {side.lower()} n'est défini dans MOB."
                     )
         for sys_data in data["sys_walls"]:
+            if sys_data["h_sys_MOB"] > sys_data["h_etage"] + 0.05:
+                logger.warning(
+                    "Import Cadwork : paroi %s de hauteur %s m supérieure à l'étage (%s m), "
+                    "vérifier la hauteur retenue pour le soulèvement (pignon, lisses).",
+                    sys_data.get("name") or sys_data.get("cadwork_id"),
+                    sys_data["h_sys_MOB"],
+                    sys_data["h_etage"],
+                )
+            g_k_sys = sys_data.get("g_k_lin")
+            g_k_sys = g_k_lin if g_k_sys is None else g_k_sys
+            w_up_sys = sys_data.get("w_up_lin")
+            w_up_sys = w_up_lin if w_up_sys is None else w_up_sys
             sys_name = self.add_sys_wall(
                 h_etage=sys_data["h_etage"],
                 h_sys_MOB=sys_data["h_sys_MOB"],
@@ -1133,6 +1619,7 @@ class MOB(Batiment):
                 Xg=sys_data["Xg"],
                 Yg=sys_data["Yg"],
                 alpha_sw=sys_data["alpha_sw"],
+                z_base=sys_data.get("z_base"),
             )
             mapping[sys_name] = sys_data.get("name") or str(sys_data.get("cadwork_id"))
             for wall_data in sys_data["walls"]:
@@ -1150,6 +1637,8 @@ class MOB(Batiment):
                     Ff_Rk_int=Ff_Rk_int,
                     Kser_ext=Kser_ext,
                     Kser_int=Kser_int,
+                    g_k_lin=g_k_sys,
+                    w_up_lin=w_up_sys,
                 )
                 keys = {}
                 for panel in wall_data["panels"]:
@@ -1341,6 +1830,12 @@ class MOB(Batiment):
                     k_sys_wall[2] = k_sys_wall[2] + k_wall[2]
                 self.data_Kser_sys_walls.loc[sys_name] = k_sys_wall
 
+        self._eff_centers = {}
+        # Raideurs brutes : la géométrie en plan (_sys_wall_geometry) ne doit pas bouger avec les exclusions.
+        self._Kser_walls_raw = self.data_Kser_walls["Kser mur"].copy()
+        if self.continuite_verticale:
+            self._apply_vertical_continuity()
+
         # Trier par index (nommés 'Système de mur' et 'Mur')
         self.data_Kser_sys_walls.sort_index(inplace=True)
         self.data_Kser_walls.sort_index(inplace=True)
@@ -1375,6 +1870,12 @@ class MOB(Batiment):
         F_iv_Rd = (1.2 * coef_double_panel * F_f_Rd * b_i * c_i) / s
         return F_iv_Rd, c_i, coef_double_panel
 
+    def _vertical_line_relief(self, wall: dict):
+        """Réduction du soulèvement par les charges linéiques : (GAMMA_G_INF·g_k − w_up)·l/2 (négative si le vent l'emporte)."""
+        q = self.GAMMA_G_INF * (wall.get("Charge linéique G") or 0 * si.kN / si.m)
+        q = q - (wall.get("Charge linéique vent ascendante") or 0 * si.kN / si.m)
+        return q * wall["Longueur"] / 2
+
     def _FtEd(self, wall_name: str):
         """
         Calcul l'effort de soulèvement d'un mur au contreventement.
@@ -1389,9 +1890,8 @@ class MOB(Batiment):
         wall = self.data_walls[wall_name]
         Fv_i_Ed_wall = self.data_walls_loads.loc[wall_name]["Fv,Ed,i ELU"]
         Ft_Ed = abs(Fv_i_Ed_wall) * sys_wall["Hauteur du système de mur"] / wall["Longueur"]
-        g_k = wall.get("Charge linéique G")
-        if g_k:
-            Ft_Ed = max(Ft_Ed - self.GAMMA_G_INF * g_k * wall["Longueur"] / 2, 0 * si.N)
+        if wall.get("Charge linéique G") or wall.get("Charge linéique vent ascendante"):
+            Ft_Ed = max(Ft_Ed - self._vertical_line_relief(wall), 0 * si.N)
         return Ft_Ed
 
     def taux_walls(self) -> "pd.DataFrame":
