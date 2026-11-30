@@ -205,6 +205,17 @@ class TestLoadCadworkData:
         reloaded.load_walls_data(str(save))
         assert list(reloaded.data_panels) == list(panels)
 
+    def test_charge_lineique_globale_et_par_paroi(self, export, mob, tmp_path, caplog):
+        export["sys_walls"][1]["g_k_lin"] = 3.0
+        export["sys_walls"][2]["h_sys_MOB"] = export["sys_walls"][2]["h_etage"] + 0.2
+        path = tmp_path / "cadwork.json"
+        path.write_text(json.dumps(export), encoding="utf-8")
+        with caplog.at_level("WARNING"):
+            mob.load_cadwork_data(str(path), g_k_lin=5.0)
+        assert mob.data_walls["S1_W1"]["Charge linéique G"] == 5 * si.kN / si.m
+        assert mob.data_walls["S2_W1"]["Charge linéique G"] == 3 * si.kN / si.m
+        assert "supérieure à l'étage" in caplog.text
+
     def test_matches_manual_definition(self, export, mob, tmp_path):
         path = tmp_path / "cadwork.json"
         path.write_text(json.dumps(export), encoding="utf-8")

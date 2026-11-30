@@ -1074,6 +1074,7 @@ class MOB(Batiment):
         Ff_Rk_int: si.N = None,
         Kser_ext: si.N / si.mm = None,
         Kser_int: si.N / si.mm = None,
+        g_k_lin: si.kN / si.m = 0,
     ) -> dict:
         """Importe les MOB exportés depuis Cadwork 3D et régénère add_sys_wall / add_wall_to_sys / add_panel_to_wall.
 
@@ -1099,6 +1100,9 @@ class MOB(Batiment):
             Ff_Rk_int (float, optional): Surcharge de Ff,Rk du connecteur intérieur en N (voir add_wall_to_sys).
             Kser_ext (float, optional): Surcharge de Kser du connecteur extérieur en N/mm (voir add_wall_to_sys).
             Kser_int (float, optional): Surcharge de Kser du connecteur intérieur en N/mm (voir add_wall_to_sys).
+            g_k_lin (float, optional): Charge linéique permanente caractéristique stabilisante en kN/m appliquée
+                aux murs importés (voir add_wall_to_sys). Une clé "g_k_lin" d'une paroi du JSON la remplace
+                pour cette paroi. Defaults to 0.
 
         Returns:
             dict: Correspondance {nom du système de mur ourocode: nom de la paroi Cadwork}.
@@ -1125,6 +1129,16 @@ class MOB(Batiment):
                         f"mais aucun connecteur {side.lower()} n'est défini dans MOB."
                     )
         for sys_data in data["sys_walls"]:
+            if sys_data["h_sys_MOB"] > sys_data["h_etage"] + 0.05:
+                logger.warning(
+                    "Import Cadwork : paroi %s de hauteur %s m supérieure à l'étage (%s m), "
+                    "vérifier la hauteur retenue pour le soulèvement (pignon, lisses).",
+                    sys_data.get("name") or sys_data.get("cadwork_id"),
+                    sys_data["h_sys_MOB"],
+                    sys_data["h_etage"],
+                )
+            g_k_sys = sys_data.get("g_k_lin")
+            g_k_sys = g_k_lin if g_k_sys is None else g_k_sys
             sys_name = self.add_sys_wall(
                 h_etage=sys_data["h_etage"],
                 h_sys_MOB=sys_data["h_sys_MOB"],
@@ -1150,6 +1164,7 @@ class MOB(Batiment):
                     Ff_Rk_int=Ff_Rk_int,
                     Kser_ext=Kser_ext,
                     Kser_int=Kser_int,
+                    g_k_lin=g_k_sys,
                 )
                 keys = {}
                 for panel in wall_data["panels"]:
