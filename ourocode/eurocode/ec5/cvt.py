@@ -653,7 +653,9 @@ class MOB(Batiment):
                         # opposés ne doivent pas se compenser, on cumule les valeurs absolues.
                         sgn = 1 if (self._val(own) or tr) >= 0 else -1
                         Fv = sgn * (abs(self._val(own)) + abs(tr)) * si.N
-                        F_ELS = sgn * (abs(delta_own * Kw_SI) + abs(tr_ELS.get(wall_name, 0.0)))
+                        own_ELS = delta_own * Kw_SI
+                        sgn_ELS = 1 if (own_ELS or tr_ELS.get(wall_name, 0.0)) >= 0 else -1
+                        F_ELS = sgn_ELS * (abs(own_ELS) + abs(tr_ELS.get(wall_name, 0.0)))
                     else:
                         Fv = own + tr * si.N
                     F_ELS_tr_sys += tr_ELS.get(wall_name, 0.0)
