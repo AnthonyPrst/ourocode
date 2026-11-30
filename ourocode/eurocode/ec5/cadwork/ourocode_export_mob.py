@@ -14,11 +14,14 @@ Règles de conversion (voir ``build_mob_export``) :
     - chaque « paroi ossature » (``attribute_controller.is_framed_wall``) devient un système de mur ;
     - les ouvertures (``is_opening``) situées dans la paroi la découpent en murs (trumeaux) ;
     - les panneaux (``is_panel``) situés dans la paroi, parallèles à son plan, filtrés par mots-clés,
-      deviennent des panneaux de contreventement ; ceux qui chevauchent une ouverture sont ignorés ;
+      deviennent des panneaux de contreventement ; ceux qui traversent une ouverture sont découpés
+      horizontalement pour conserver leurs portions situées dans les trumeaux pleins ;
     - la face extérieure est celle opposée au centre de gravité en plan des parois de l'étage ;
     - deux panneaux superposés dans un même trumeau sont liés par ``on_top_of`` ;
     - depuis la version 2, chaque panneau exporte aussi ``x_panel``/``z_panel`` et les positions
-      individuelles ``x_positions``/``z_positions`` (mm, repère local de la paroi).
+      individuelles ``x_positions``/``z_positions`` (mm, repère local de la paroi) ;
+    - depuis la version 3, chaque paroi exporte ``wall_thickness`` (m), ses ouvertures réelles et
+      les panneaux hors trumeau plein dans ``non_structural_panels`` pour la visualisation.
 
 Le contenu de la sélection active est exporté ; à défaut, tous les éléments visibles.
 """
@@ -30,7 +33,7 @@ import json
 import math
 
 FORMAT = "ourocode.MOB.cadwork"
-VERSION = 2
+VERSION = 3
 
 # Options par défaut, modifiables en tête de script ou via build_mob_export(options=...)
 DEFAULT_OPTIONS = {
@@ -184,7 +187,14 @@ def build_mob_export(
         if locs:
             loc = locs[0]
             f = frames[loc[1]]
-            holes[loc[1]].append((loc[2][0] - f["s"][0], loc[2][1] - f["s"][0]))
+            holes[loc[1]].append(
+                {
+                    "id": op.get("id"),
+                    "name": op.get("name"),
+                    "s": (loc[2][0] - f["s"][0], loc[2][1] - f["s"][0]),
+                    "z": (loc[4][0] - f["z"][0], loc[4][1] - f["z"][0]),
+                }
+            )
 
     wall_panels = {wid: [] for wid in frames}
     for p in panels:
@@ -220,58 +230,131 @@ def build_mob_export(
             }
         )
 
-    sys_walls = []
+    sys_walls, visual_systems = [], []
     wall_by_id = {w["id"]: w for w in walls}
     for wid, f in frames.items():
         L = f["s"][1] - f["s"][0]
         H = f["z"][1] - f["z"][0]
-        segments = [(a, b) for a, b in _subtract_intervals((0.0, L), holes[wid]) if b - a >= opt["min_wall_length"]]
-        sub_walls, weights = [], []
-        remaining = list(wall_panels[wid])
-        for a, b in segments:
-            inside = [p for p in remaining if p["s"][0] >= a - tol and p["s"][1] <= b + tol]
-            remaining = [p for p in remaining if p not in inside]
+        hole_intervals = [h["s"] for h in holes[wid]]
+        segments = [
+            (a, b)
+            for a, b in _subtract_intervals((0.0, L), hole_intervals)
+            if b - a >= opt["min_wall_length"]
+        ]
+        openings_out = [
+            {
+                "position": _round(h["s"][0] / 1000),
+                "length": _round((h["s"][1] - h["s"][0]) / 1000),
+                "z_position": _round(h["z"][0] / 1000),
+                "height": _round((h["z"][1] - h["z"][0]) / 1000),
+            }
+            for h in holes[wid]
+        ]
+
+        # Un panneau traversant une ouverture n'est pas rejeté en entier : ses
+        # portions situées dans chaque trumeau plein sont découpées et peuvent
+        # contreventer ces trumeaux. Les portions dans l'emprise horizontale des
+        # ouvertures restent non structurales car elles ne sont pas pleine hauteur.
+        pieces_by_segment = [[] for _ in segments]
+        unassigned = []
+        for panel in wall_panels[wid]:
+            assigned = []
+            for segment_index, (a, b) in enumerate(segments):
+                x0 = max(panel["s"][0], a)
+                x1 = min(panel["s"][1], b)
+                if x1 - x0 <= 1.0:
+                    continue
+                piece = dict(panel)
+                piece["s"] = (x0, x1)
+                piece["b"] = x1 - x0
+                assigned.append((segment_index, piece))
+            for piece_index, (segment_index, piece) in enumerate(assigned, 1):
+                piece["piece_index"] = piece_index
+                piece["piece_count"] = len(assigned)
+                pieces_by_segment[segment_index].append(piece)
+            if not assigned:
+                unassigned.append(panel)
+
+        sub_walls, weights, rejected_pieces = [], [], []
+        for (_a, _b), inside in zip(segments, pieces_by_segment):
             if not inside:
                 continue
             pos0 = min(p["s"][0] for p in inside)
             pos1 = max(p["s"][1] for p in inside)
-            panels_out = _group_panels(inside, warnings, wall_by_id[wid].get("name"), tol, z_base=f["z"][0])
-            for p in inside:
+            panels_out, rejected = _group_panels(
+                inside, warnings, wall_by_id[wid].get("name"), tol,
+                z_base=f["z"][0], wall_height=H)
+            rejected_pieces.extend(rejected)
+            if not panels_out:
+                continue
+            segment_ids = {panel_id for panel in panels_out for panel_id in panel["cadwork_ids"]}
+            structural_inside = [p for p in inside if p["id"] in segment_ids]
+            pos0 = min(p["s"][0] for p in structural_inside)
+            pos1 = max(p["s"][1] for p in structural_inside)
+            for p in structural_inside:
                 weights.append((p["b"], (p["s"][0] + p["s"][1]) / 2))
             sub_walls.append(
                 {"position": _round(pos0 / 1000), "l_MOB": _round((pos1 - pos0) / 1000), "panels": panels_out}
             )
-        for p in remaining:
+        for p in unassigned:
             ignored.append({"cadwork_id": p["id"], "name": p["name"], "reason": "chevauche une ouverture"})
-        if not sub_walls:
-            warnings.append(f"Paroi {wall_by_id[wid].get('name') or wid} : aucun panneau de contreventement retenu.")
-            continue
-        xc = sum(w * c for w, c in weights) / sum(w for w, _ in weights)
+
+        structural_ids = {
+            panel_id
+            for wall in sub_walls
+            for panel in wall["panels"]
+            for panel_id in panel["cadwork_ids"]
+        }
+        panel_by_id = {p["id"]: p for p in wall_panels[wid]}
+        visual_sources = list(unassigned)
+        visual_seen = {p["id"] for p in visual_sources}
+        for piece in rejected_pieces:
+            pid = piece["id"]
+            if pid in structural_ids or pid in visual_seen:
+                continue
+            visual_sources.append(panel_by_id[pid])
+            visual_seen.add(pid)
+            ignored.append({"cadwork_id": pid, "name": piece["name"], "reason": "hors pleine hauteur de mur"})
+
+        non_structural = []
+        for p in visual_sources:
+            entry = _panel_entry([p], p["side"], z_base=f["z"][0])
+            entry["key"] = f"{entry['key']}_vis"
+            non_structural.append(entry)
+
+        xc = sum(w * c for w, c in weights) / sum(w for w, _ in weights) if weights else L / 2
         origin = (f["p0"][0] + f["s"][0] * f["u"][0], f["p0"][1] + f["s"][0] * f["u"][1])
         t_mid = (f["t"][0] + f["t"][1]) / 2
         origin = (origin[0] + t_mid * f["n"][0], origin[1] + t_mid * f["n"][1])
         Xg, Yg = origin[0] + xc * f["u"][0], origin[1] + xc * f["u"][1]
-        sys_walls.append(
-            {
-                "cadwork_id": wid,
-                "name": wall_by_id[wid].get("name"),
-                "etage": f["storey"],
-                "h_etage": _round(storeys.get(f["storey"]) or H / 1000),
-                "h_sys_MOB": _round(H / 1000),
-                "l_sys_MOB": _round(L / 1000),
-                "Xg": _round(Xg / 1000),
-                "Yg": _round(Yg / 1000),
-                "alpha_sw": _round(math.degrees(math.atan2(f["u"][1], f["u"][0])) % 360, 2),
-                "z_base": _round(f["z"][0] / 1000),
-                "walls": sub_walls,
-            }
-        )
+        system_data = {
+            "cadwork_id": wid,
+            "name": wall_by_id[wid].get("name"),
+            "etage": f["storey"],
+            "h_etage": _round(storeys.get(f["storey"]) or H / 1000),
+            "h_sys_MOB": _round(H / 1000),
+            "l_sys_MOB": _round(L / 1000),
+            "wall_thickness": _round((f["t"][1] - f["t"][0]) / 1000),
+            "Xg": _round(Xg / 1000),
+            "Yg": _round(Yg / 1000),
+            "alpha_sw": _round(math.degrees(math.atan2(f["u"][1], f["u"][0])) % 360, 2),
+            "z_base": _round(f["z"][0] / 1000),
+            "openings": openings_out,
+            "non_structural_panels": non_structural,
+            "walls": sub_walls,
+        }
+        if sub_walls:
+            sys_walls.append(system_data)
+        else:
+            warnings.append(f"Paroi {wall_by_id[wid].get('name') or wid} : aucun panneau de contreventement retenu.")
+            visual_systems.append(system_data)
     return {
         "format": FORMAT,
         "version": VERSION,
         "units": {"plan": "m", "panneaux": "mm"},
         "options": opt,
         "sys_walls": sys_walls,
+        "visual_systems": visual_systems,
         "ignored": ignored,
         "warnings": warnings,
     }
@@ -286,9 +369,23 @@ def _mid_plan(frame):
     )
 
 
-def _group_panels(panels, warnings, wall_label, tol, z_base=0.0):
-    """Regroupe les panneaux d'un trumeau : piles verticales (on_top_of) et panneaux identiques (number)."""
-    out = []
+def _covers_wall_height(col, z_base, wall_height, tol):
+    """Colonne verticale continue du bas au haut de la paroi ossature."""
+    if wall_height is None:
+        return True
+    covered = z_base
+    if not col or col[0]["z"][0] > z_base + tol:
+        return False
+    for panel in col:
+        if panel["z"][0] > covered + tol:
+            return False
+        covered = max(covered, panel["z"][1])
+    return covered >= z_base + wall_height - tol
+
+
+def _group_panels(panels, warnings, wall_label, tol, z_base=0.0, wall_height=None):
+    """Regroupe les panneaux structuraux d'un trumeau et renvoie aussi les panneaux hors pleine hauteur."""
+    out, rejected = [], []
     for side in ("Extérieur", "Intérieur"):
         columns = []
         for p in sorted((p for p in panels if p["side"] == side), key=lambda p: (p["s"][0], p["z"][0])):
@@ -304,6 +401,9 @@ def _group_panels(panels, warnings, wall_label, tol, z_base=0.0):
         singles = {}
         for col in columns:
             col.sort(key=lambda p: p["z"][0])
+            if not _covers_wall_height(col, z_base, wall_height, tol):
+                rejected.extend(col)
+                continue
             if len(col) == 1:
                 p = col[0]
                 key = (round(p["h"]), round(p["b"]), round(p["thickness"], 1), p.get("material"))
@@ -322,13 +422,14 @@ def _group_panels(panels, warnings, wall_label, tol, z_base=0.0):
                 below = entry["key"]
         for group in singles.values():
             out.append(_panel_entry(group, side, z_base=z_base))
-    return out
+    return out, rejected
 
 
 def _panel_entry(group, side, z_base=0.0):
     p = group[0]
+    piece_suffix = f"_{p['piece_index']}" if p.get("piece_count", 1) > 1 else ""
     return {
-        "key": f"cw{p['id']}",
+        "key": f"cw{p['id']}{piece_suffix}",
         "cadwork_ids": [g["id"] for g in group],
         "position_panel": side,
         "h_panel": _round(p["h"], 1),
