@@ -843,3 +843,13 @@ class TestMOBMultiEtages:
         assert np.isclose(loads.loc[f"{r1[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value, brut_r1 - 0.9 * 2e3 * 1.2)
         expected = 4.5e3 * 2.5 / 2.4 + brut_r1 - 0.9 * 6e3 * 1.2
         assert np.isclose(loads.loc[f"{rdc[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value, expected)
+
+    def test_excentricite_cumul_en_valeur_absolue(self, mob):
+        rdc = self._floor(mob, "RDC")
+        r1 = self._floor(mob, "R+1")
+        eff = {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5}
+        loads = mob.calculate_building_loads({"RDC": eff, "R+1": eff}, e_acc=1.0)
+        # Pignons : effort de torsion seul, de signe variable selon le cas +/- e_acc retenu.
+        F_r1 = abs(loads.loc[f"{r1[2]}_W1", "Fv,Ed,i ELU"].value)
+        F_rdc = abs(loads.loc[f"{rdc[2]}_W1", "Fv,Ed,i ELU"].value)
+        assert F_r1 > 0 and np.isclose(F_rdc, 2 * F_r1)

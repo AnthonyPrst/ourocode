@@ -600,7 +600,9 @@ class MOB(Batiment):
                 horizontal appliqué au niveau de chaque étage (non cumulé). Un étage absent ne reçoit
                 que les efforts des étages supérieurs.
             alpha_Fw (float): Angle des efforts en degrés (sens trigonométrique). Defaults to 0.
-            e_acc (float): Excentricité accidentelle en m (voir calculate_loads_and_deformations). Defaults to 0.
+            e_acc (float): Excentricité accidentelle en m (voir calculate_loads_and_deformations). L'enveloppe
+                étant retenue à chaque étage, les efforts propres et transmis sont cumulés en valeur absolue.
+                Defaults to 0.
             floors (list, optional): Étages du bas vers le haut. Par défaut RDC, R+1… ou l'ordre de saisie.
             continuite_verticale (bool): Exclut les murs discontinus sur la hauteur. Defaults to True.
 
@@ -632,8 +634,16 @@ class MOB(Batiment):
                     Kw_SI = self._val(Kw)
                     own = self.data_walls_loads.loc[wall_name, "Fv,Ed,i ELU"] if eff.get("Fw_Ed_ELS") else None
                     own = 0 * si.N if own is None or np.isnan(self._val(own)) else own
-                    Fv = own + tr_ELU.get(wall_name, 0) * si.N
+                    tr = tr_ELU.get(wall_name, 0)
                     F_ELS = delta_own * Kw_SI + tr_ELS.get(wall_name, 0.0)
+                    if e_acc:
+                        # Enveloppe ±e_acc retenue séparément à chaque étage : les pics de signes
+                        # opposés ne doivent pas se compenser, on cumule les valeurs absolues.
+                        sgn = 1 if (self._val(own) or tr) >= 0 else -1
+                        Fv = sgn * (abs(self._val(own)) + abs(tr)) * si.N
+                        F_ELS = sgn * (abs(delta_own * Kw_SI) + abs(tr_ELS.get(wall_name, 0.0)))
+                    else:
+                        Fv = own + tr * si.N
                     F_ELS_tr_sys += tr_ELS.get(wall_name, 0.0)
                     h = sys_wall["Hauteur du système de mur"]
                     # Soulèvement brut transmis vers le bas : g_k_lin est déjà cumulée par étage,
