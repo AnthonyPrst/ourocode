@@ -862,3 +862,55 @@ class TestMOBMultiEtages:
         F_r1 = abs(loads.loc[f"{r1[2]}_W1", "Fv,Ed,i ELU"].value)
         F_rdc = abs(loads.loc[f"{rdc[2]}_W1", "Fv,Ed,i ELU"].value)
         assert F_r1 > 0 and np.isclose(F_rdc, 2 * F_r1)
+
+    def test_repartition_resultantes_vent_par_niveau(self, mob):
+        self._floor(mob, "RDC")
+        self._floor(mob, "R+1")
+        resultants = [
+            {"Fw_Ed_ELS": 10, "Fw_Ed_ELU": 15, "XFw": 4, "YFw": 5, "ZFw": 1.4},  # mi-hauteur RDC
+            {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 16, "YFw": 5, "ZFw": 4.2},  # mi-hauteur R+1
+            {"Fw_Ed_ELS": 2, "Fw_Ed_ELU": 3, "XFw": 10, "YFw": 5, "ZFw": 7.0},  # toiture
+        ]
+        efforts = mob.distribute_wind_loads(resultants)
+        levels = mob.data_wind_levels
+        assert np.isclose(levels.loc["Fondations", "Fw,Ed ELU"].value, 7.5e3)
+        assert np.isclose(efforts["RDC"]["Fw_Ed_ELU"], 7.5 + 4.5)
+        assert np.isclose(efforts["R+1"]["Fw_Ed_ELU"], 4.5 + 3)
+        assert np.isclose(efforts["RDC"]["XFw"], (7.5 * 4 + 4.5 * 16) / 12)
+        assert np.isclose(levels.loc["R+1", "z niveau"].value, 5.6)
+        by_list = mob.calculate_building_loads(resultants)
+        assert np.isclose(
+            by_list.loc["S1_W1", "Fv,Ed,i ELU"].value + by_list.loc["S2_W1", "Fv,Ed,i ELU"].value, 19.5e3
+        )
+
+    def test_vent_ascendant_majore_le_soulevement(self, mob):
+        rdc = self._floor(mob, "RDC", g_k_lin=2)
+        wall = mob.data["RDC"][rdc[0]]["Murs"][f"{rdc[0]}_W1"]
+        wall["Charge linéique vent ascendante"] = 3 * si.kN / si.m
+        loads = mob.calculate_building_loads({"RDC": {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5}})
+        expected = 4.5e3 * 2.5 / 2.4 + (3e3 - 0.9 * 2e3) * 1.2
+        assert np.isclose(loads.loc[f"{rdc[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value, expected)
+        assert np.isclose(mob._FtEd(f"{rdc[0]}_W1").value, expected)
+
+    def test_vent_vertical_toiture_reparti_et_descendu(self, mob):
+        rdc = self._floor(mob, "RDC")
+        r1 = self._floor(mob, "R+1")
+        # Centre des murs en plan : x = (2,2 + 10 + 0 + 20) / 4 = 8,05 m, y = 5 m.
+        up = mob.distribute_roof_uplift(9.6, 8.05, 5)
+        assert set(up.index) == {f"{s}_W1" for s in r1}
+        # Résultante au centre : charge uniforme sur les 4 murs de 2,4 m.
+        assert all(np.isclose(v.value, 9.6e3 / 9.6) for v in up["w,up,Ed"])
+        excentre = mob.distribute_roof_uplift(9.6, 9, 5)
+        total = sum(v.value * 2.4 for v in excentre["w,up,Ed"])
+        assert np.isclose(total, 9.6e3)
+        assert excentre.loc[f"{r1[3]}_W1", "w,up,Ed"].value > excentre.loc[f"{r1[2]}_W1", "w,up,Ed"].value
+        loads = mob.calculate_building_loads(
+            {"R+1": {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5}}, Fw_up_Ed=9.6, XFw_up=8.05, YFw_up=5
+        )
+        w = 1e3  # N/m
+        Ft_r1 = loads.loc[f"{r1[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value
+        assert np.isclose(Ft_r1, 4.5e3 * 2.5 / 2.4 + w * 1.2)
+        Ft_rdc = loads.loc[f"{rdc[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value
+        assert np.isclose(Ft_rdc, 4.5e3 * 2.5 / 2.4 + 4.5e3 * 2.5 / 2.4 + w * 1.2)
+        # Pignons sans effort horizontal : seul le vent ascendant descend.
+        assert np.isclose(loads.loc[f"{rdc[2]}_W1", "Ft,Ed,i ELU (soulèvement)"].value, w * 1.2)
