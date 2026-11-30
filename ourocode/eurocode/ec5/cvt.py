@@ -462,7 +462,7 @@ class MOB(Batiment):
         tb = sorted((t(b0), t(b1)))
         return max(0.0, min(ta[1], tb[1]) - max(ta[0], tb[0])), (1 if cos(alpha_a - alpha_b) > 0 else -1)
 
-    def vertical_continuity(self, floors: list = None) -> "pd.DataFrame":
+    def vertical_continuity(self, floors: list | None = None) -> "pd.DataFrame":
         """Analyse la continuité verticale des murs MOB et la descente des efforts vers les fondations.
 
         Un mur n'est contreventant que s'il est continu sur toute la hauteur du bâtiment :
@@ -493,7 +493,7 @@ class MOB(Batiment):
             _, alpha, p0, p1, _ = walls[wall_name]
             out = []
             for other in by_floor.get(etage, []):
-                o_etage, o_alpha, o0, o1, _ = walls[other]
+                _o_etage, o_alpha, o0, o1, _ = walls[other]
                 overlap, sign = self._overlap((alpha, p0, p1), (o_alpha, o0, o1))
                 if overlap >= self.RECOUVREMENT_MIN * min(lengths[wall_name], lengths[other]) - 1e-9:
                     out.append((other, overlap, sign))
@@ -578,7 +578,7 @@ class MOB(Batiment):
         efforts: dict,
         alpha_Fw: float = 0,
         e_acc: si.m = 0,
-        floors: list = None,
+        floors: list | None = None,
         continuite_verticale: bool = True,
     ) -> "pd.DataFrame":
         """Calcule les efforts de tous les étages avec descente des charges jusqu'aux fondations.
