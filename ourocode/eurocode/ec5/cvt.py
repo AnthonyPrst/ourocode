@@ -544,7 +544,7 @@ class MOB(Batiment):
                 ]
         # Les efforts ne descendent que dans des murs contreventants (continus jusqu'aux fondations).
         continuous = set(self.data_continuity.index[self.data_continuity["Continu"].astype(bool)])
-        for wall_name, transfers in self._wall_transfers.items():
+        for wall_name, transfers in self._wall_transfers.items() if self.continuite_verticale else ():
             kept = [(w, r, sg) for w, r, sg in transfers if w in continuous]
             total = sum(r for _, r, _ in kept)
             self._wall_transfers[wall_name] = [(w, r / total, sg) for w, r, sg in kept] if total else []
