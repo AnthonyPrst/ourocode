@@ -530,6 +530,12 @@ class MOB(Batiment):
                     motif,
                     ", ".join(w for w, _, _ in below_walls) or ("fondations" if i == 0 else ""),
                 ]
+        # Les efforts ne descendent que dans des murs contreventants (continus jusqu'aux fondations).
+        continuous = set(self.data_continuity.index[self.data_continuity["Continu"].astype(bool)])
+        for wall_name, transfers in self._wall_transfers.items():
+            kept = [(w, r, sg) for w, r, sg in transfers if w in continuous]
+            total = sum(r for _, r, _ in kept)
+            self._wall_transfers[wall_name] = [(w, r / total, sg) for w, r, sg in kept] if total else []
         for wall_name, row in self.data_continuity.iterrows():
             if not row["Continu"]:
                 logger.warning("MOB : mur %s non contreventant (%s).", wall_name, row["Motif"])
