@@ -217,7 +217,7 @@ class TestLoadCadworkData:
         assert "supérieure à l'étage" in caplog.text
 
     def test_taux_nul_pour_systeme_sans_raideur(self):
-        assert EC5.MOB._ratio_percent(float("nan") * si.kN, 0 * si.kN) == 0.0
+        assert EC5.MOB._ratio_percent(float("nan") * si.kN, 0 * si.kN) == float("inf")
         assert EC5.MOB._ratio_percent(0 * si.kN, 0 * si.kN) == 0.0
         assert EC5.MOB._ratio_percent(1 * si.kN, 0 * si.kN) == float("inf")
 

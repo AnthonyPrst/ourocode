@@ -102,11 +102,11 @@ class MOB(Batiment):
         """Taux action/résistance en %, infini si la résistance est nulle.
 
         Un élément sans raideur ni résistance (ex. trumeau trop élancé) n'attire aucun effort
-        dans la répartition par raideur : son taux est nul et non infini.
+        dans la répartition par raideur : son taux est nul et non infini. Un effort non calculé
+        (NaN, étage non résolu) reste infini pour ne pas masquer une vérification manquante.
         """
         if cls._val(resistance) == 0:
-            effort = cls._val(action)
-            if effort != effort or abs(effort) < 1e-9:
+            if abs(cls._val(action)) < 1e-9:
                 return 0.0
             return float("inf")
         return round(abs(action * 100 / resistance), 2)
@@ -376,7 +376,8 @@ class MOB(Batiment):
             Ksw = Ks.loc[name, "Kser système de mur"]
             for wall_name, wall in self.data[etage][name]["Murs"].items():
                 Kw = self.data_Kser_walls.loc[wall_name, "Kser mur"]
-                Fv_wall = Fv_ELU * Kw / Ksw
+                # Un système sans raideur n'attire aucun effort (évite 0/0 = NaN).
+                Fv_wall = Fv_ELU * Kw / Ksw if self._val(Ksw) else 0 * si.N
                 self.data_walls_loads.loc[wall_name, "Étage"] = etage
                 self.data_walls_loads.loc[wall_name, "Fv,Ed,i ELU"] = Fv_wall
                 # traction dans le montant d'extrémité
