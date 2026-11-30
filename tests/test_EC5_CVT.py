@@ -937,3 +937,15 @@ class TestMOBMultiEtages:
         assert mob._wall_supports[f"{r1[0]}_W1"][0][0] == f"{rdc[0]}_W1"
         w_r1 = mob.data_roof_uplift.loc[f"{r1[0]}_W1", "w,up,Ed"].value
         assert loads.loc[f"{rdc[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value >= w_r1 * 1.2
+
+    def test_vent_ascendant_gradient_le_long_du_mur(self, mob):
+        self._floor(mob, "RDC")
+        up = mob.distribute_roof_uplift(9.6, 8.05, 7)
+        pignon = up.loc["S3_W1"]
+        assert pignon["Δw,up,Ed"].value > 0
+        loads = mob.calculate_building_loads(
+            {"RDC": {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5}}, Fw_up_Ed=9.6, XFw_up=8.05, YFw_up=7
+        )
+        Fv = abs(loads.loc["S3_W1", "Fv,Ed,i ELU"].value)
+        R_max = 2.4 * (pignon["w,up,Ed"].value / 2 + pignon["Δw,up,Ed"].value / 12)
+        assert np.isclose(loads.loc["S3_W1", "Ft,Ed,i ELU (soulèvement)"].value, Fv * 2.5 / 2.4 + R_max)

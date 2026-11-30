@@ -678,7 +678,9 @@ class MOB(Batiment):
             etage (str, optional): Étage portant la toiture. Defaults to l'étage le plus haut.
 
         Returns:
-            pd.DataFrame: data_roof_uplift indexé par mur, colonnes ["Étage", "w,up,Ed"] (kN/m).
+            pd.DataFrame: data_roof_uplift indexé par mur, colonnes ["Étage", "w,up,Ed", "Δw,up,Ed"] (kN/m) :
+                charge moyenne et écart entre extrémités. L'ancrage le plus chargé reprend
+                l·(w/2 + Δw/12) (réaction d'une charge trapézoïdale).
         """
         if not hasattr(self, "data_Kser_walls"):
             self.get_Kser_wall()
@@ -686,7 +688,7 @@ class MOB(Batiment):
         etage = etage or order[-1]
         walls, _ = self._plan_walls()
         segs = {w: (p0, p1) for w, (e, _a, p0, p1, _s) in walls.items() if e == etage}
-        self.data_roof_uplift = pd.DataFrame(columns=["Étage", "w,up,Ed"], dtype=object)
+        self.data_roof_uplift = pd.DataFrame(columns=["Étage", "w,up,Ed", "Δw,up,Ed"], dtype=object)
         self.data_roof_uplift.index.name = "Mur"
         L = {w: ((p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2) ** 0.5 for w, (p0, p1) in segs.items()}
         total = sum(L.values())
@@ -705,9 +707,11 @@ class MOB(Batiment):
         F = float(Fw_up_Ed)
         b, c = np.linalg.pinv(np.array([[Ixx, Ixy], [Ixy, Iyy]])) @ np.array([F * (XFw_up - xb), F * (YFw_up - yb)])
         a = F / total
-        for w in segs:
-            value = a + b * (mid[w][0] - xb) + c * (mid[w][1] - yb)
-            self.data_roof_uplift.loc[w] = [etage, max(float(value), 0.0) * si.kN / si.m]
+        for w, (p0, p1) in segs.items():
+            # Valeurs aux extrémités du mur (charge linéaire le long du mur), ramenées à 0 si descendantes.
+            w0 = max(float(a + b * (p0[0] - xb) + c * (p0[1] - yb)), 0.0)
+            w1 = max(float(a + b * (p1[0] - xb) + c * (p1[1] - yb)), 0.0)
+            self.data_roof_uplift.loc[w] = [etage, (w0 + w1) / 2 * si.kN / si.m, abs(w1 - w0) * si.kN / si.m]
         return self.data_roof_uplift
 
     def calculate_building_loads(
@@ -767,7 +771,8 @@ class MOB(Batiment):
         tr_ELU, tr_ELS, tr_Ft, tr_w = {}, {}, {}, {}
         if Fw_up_Ed:
             for wall_name, row in self.distribute_roof_uplift(Fw_up_Ed, XFw_up, YFw_up, order[-1]).iterrows():
-                tr_w[wall_name] = self._val(row["w,up,Ed"])  # N/m
+                # Charge uniforme équivalente à la réaction de l'extrémité la plus chargée : w + Δw/6.
+                tr_w[wall_name] = self._val(row["w,up,Ed"]) + self._val(row["Δw,up,Ed"]) / 6  # N/m
         elif hasattr(self, "data_roof_uplift"):
             del self.data_roof_uplift
         for etage in reversed(order):
