@@ -238,3 +238,47 @@ class TestToitureMultiple:
                 load_area=10, nb_travees=1, z=8,
                 **{**METRO, "h_bat": 8, "b_bat": 30, "d_bat": 30, "alpha_toit": 15},
             )
+
+
+class TestResultantesFwZones:
+    def test_centroide_polygone_vertical_et_triangle(self):
+        rectangle = [(0, 2, 0), (4, 2, 0), (4, 2, 6), (0, 2, 6)]
+        assert Vent.centroide_polygone_3d(rectangle) == pytest.approx((2, 2, 3))
+
+        triangle = [(0, 0, 0), (6, 0, 0), (0, 3, 0)]
+        assert Vent.centroide_polygone_3d(triangle) == pytest.approx((2, 1, 0))
+
+    def test_resultante_horizontale_position_ponderee(self):
+        # Deux murs dans le plan XY : la pression positive au vent et la
+        # dépression sous le vent poussent toutes deux vers +Z.
+        zones = [
+            {"zone": "D", "aire": 10, "centre": (5, 1, 0), "normale": (0, 0, -1), "cpe": 0.8},
+            {"zone": "E", "aire": 10, "centre": (5, 2, 10), "normale": (0, 0, 1), "cpe": -0.4},
+        ]
+        res = Vent.resultantes_Fw_zones(zones, qp=1.0, vertical_axis=1)["horizontal"]
+        assert res["Fw"] == pytest.approx(12.0)
+        assert res["vecteur"] == pytest.approx((0.0, 0.0, 12.0))
+        assert res["point"] == pytest.approx((5.0, 4 / 3, 10 / 3))
+
+    def test_resultante_verticale_deux_cpi(self):
+        # Toiture horizontale, normale extérieure +Y : Cpe - Cpi négatif
+        # produit un soulèvement (+Y) dans le repère de l'outil climatique.
+        zones = [
+            {"zone": "H", "aire": 20, "centre": (4, 6, 5), "normale": (0, 1, 0), "cpe": -0.5},
+        ]
+        res = Vent.resultantes_Fw_zones(zones, qp=1.0, vertical_axis=1)["vertical"]
+        assert res[0.2]["Fw"] == pytest.approx(14.0)
+        assert res[-0.3]["Fw"] == pytest.approx(4.0)
+        assert res[0.2]["point"] == pytest.approx((4, 6, 5))
+        assert res[-0.3]["point"] == pytest.approx((4, 6, 5))
+
+    def test_position_verticale_signee_peut_sortir_du_batiment(self):
+        # Somme nette faible par compensation : le barycentre algébrique est
+        # éloigné, comme dans les tableaux de quantification EC1.
+        zones = [
+            {"zone": "H", "aire": 10, "centre": (0, 0, 0), "normale": (0, 1, 0), "cpe": 0.6},
+            {"zone": "I", "aire": 10, "centre": (0, 0, 10), "normale": (0, 1, 0), "cpe": -0.5},
+        ]
+        res = Vent.resultantes_Fw_zones(zones, qp=1.0, cpi_values=[0.2], vertical_axis=1)["vertical"][0.2]
+        assert res["Fw"] == pytest.approx(3.0)
+        assert res["point"][2] == pytest.approx(70 / 3)
