@@ -642,6 +642,19 @@ class Vent(Batiment):
     def Fw_i(self, Aref: float):
         pass  # 5.6
 
+    @staticmethod
+    def aire_reference_frottement(longueur_vent, largeur_travers, hauteur, largeur_toiture=None):
+        """Aire de référence Afr des surfaces parallèles au vent (EN 1991-1-4 §7.5).
+
+        La bande amont de longueur x = min(2·b, 4·h) est exclue. ``largeur_toiture``
+        est la largeur développée de toiture perpendiculaire au vent (largeur en plan
+        pour une terrasse, somme des largeurs de versants sinon).
+        """
+        x = min(2.0 * float(largeur_travers), 4.0 * float(hauteur))
+        longueur = max(0.0, float(longueur_vent) - x)
+        largeur_toit = float(largeur_travers if largeur_toiture is None else largeur_toiture)
+        return (2.0 * float(hauteur) + largeur_toit) * longueur
+
     def Ffr(self, Afr: float, Cfr: str = CFR):
         """Retourne les forces de frottement sur le bâtiment en N selon l'EN 1991-1-4 §5.7/7.5.
 
