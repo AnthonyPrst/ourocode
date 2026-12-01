@@ -24,6 +24,7 @@ class MOB(Batiment):
     RECOUVREMENT_MIN = 0.5  # recouvrement vertical minimal entre murs superposés (part du mur le plus court)
     TOL_ALIGNEMENT = 0.2  # écart maximal en m entre les axes de deux murs superposés
     POSITION_PANEL = ("Extérieur", "Intérieur")
+    MODE_PIGNON = ("Diaphragme à l'étage", "Rampant contreventant")
     COEFF_DOUBLE_PANEL = {
         "Non": 1,
         "Panneau et organe identiques": 1,
@@ -1458,6 +1459,7 @@ class MOB(Batiment):
         number: int = 1,
         position_panel: str = POSITION_PANEL,
         on_top_of: str = None,
+        h_ref: si.mm = None,
     ) -> str:
         """Ajoute un panneau de contreventement à un mur interne.
 
@@ -1477,6 +1479,8 @@ class MOB(Batiment):
                 "Intérieur" : face intérieure du mur.
             on_top_of (str, optional): Nom du panneau inférieur si ce panneau est posé
                 en empilé vertical (panneaux en H/2). Defaults to None.
+            h_ref (float, optional): Hauteur de mur de référence au droit du panneau en mm, pour le test
+                h/b > 4 et c_i (pignon à rampant contreventant). Par défaut hauteur du système de mur.
 
         Returns:
             str: Nom attribué au panneau (ex. : "S1_W1_P1").
@@ -1511,6 +1515,9 @@ class MOB(Batiment):
         # du mur (et non du panneau) pour les panneaux empilés ou les largeurs résiduelles recoupées au bord
         # d'une ouverture. Les bandes horizontales b > 4h (compléments de hauteur, rives) sont aussi exclues.
         h_wall = self._val(self.data[etage_found][sys_name]["Hauteur du système de mur"]) * 1e3
+        if h_ref:
+            h_wall = h_ref
+            panel["Hauteur de référence"] = h_ref * si.mm
         if b_panel < max(h_wall, h_panel) / 4 or h_panel < b_panel / 4:
             panel["Contreventement"] = False
 
@@ -1593,6 +1600,7 @@ class MOB(Batiment):
         g_k_lin: si.kN / si.m = 0,
         w_up_lin: si.kN / si.m = 0,
         g_k_lin_etages: dict | None = None,
+        pignon: str = MODE_PIGNON,
     ) -> dict:
         """Importe les MOB exportés depuis Cadwork 3D et régénère add_sys_wall / add_wall_to_sys / add_panel_to_wall.
 
@@ -1628,6 +1636,14 @@ class MOB(Batiment):
                 calculate_building_loads descend et cumule les charges des murs supérieurs). Remplace g_k_lin
                 pour les étages renseignés ; une clé "g_k_lin" d'une paroi du JSON reste prioritaire.
                 Defaults to None.
+            pignon (str): Traitement des parois pignon (triangle, trapèze, export v5), remplacé par une clé
+                "pignon" de la paroi du JSON :
+                "Diaphragme à l'étage" : l'effort est ramené en tête de la partie rectangulaire (hauteur à l'égout,
+                min(h_left, h_right)) ; les panneaux sont recoupés à cette hauteur et la partie haute du pignon
+                n'est pas contreventante (à vérifier séparément hors plan) ;
+                "Rampant contreventant" : le rampant est un diaphragme ; chaque panneau est testé (h/b > 4, c_i)
+                avec la hauteur de la paroi en tête du panneau, le soulèvement avec la hauteur au faîtage
+                (méthode A hors de son cadre strict). Defaults to "Diaphragme à l'étage".
 
         Returns:
             dict: Correspondance {nom du système de mur ourocode: nom de la paroi Cadwork}.
@@ -1662,6 +1678,18 @@ class MOB(Batiment):
                     sys_data["h_sys_MOB"],
                     sys_data["h_etage"],
                 )
+            pignon_mode = sys_data.get("pignon") or (pignon[0] if isinstance(pignon, (tuple, list)) else pignon)
+            gable = bool(sys_data.get("gable"))
+            h_cut = None
+            if gable and pignon_mode == self.MODE_PIGNON[0]:
+                h_cut = min(float(sys_data.get("h_left") or 0), float(sys_data.get("h_right") or 0))
+                h_cut = min(h_cut or sys_data["h_sys_MOB"], sys_data["h_sys_MOB"])
+            elif gable:
+                logger.warning(
+                    "Import Cadwork : paroi pignon %s en rampant contreventant, méthode A (EN 1995-1-1 §9.2.4.2) "
+                    "appliquée hors de son cadre strict (panneaux non rectangulaires).",
+                    sys_data.get("name") or sys_data.get("cadwork_id"),
+                )
             g_k_sys = sys_data.get("g_k_lin")
             if g_k_sys is None:
                 g_k_sys = (g_k_lin_etages or {}).get(sys_data["etage"], g_k_lin)
@@ -1669,7 +1697,7 @@ class MOB(Batiment):
             w_up_sys = w_up_lin if w_up_sys is None else w_up_sys
             sys_name = self.add_sys_wall(
                 h_etage=sys_data["h_etage"],
-                h_sys_MOB=sys_data["h_sys_MOB"],
+                h_sys_MOB=h_cut or sys_data["h_sys_MOB"],
                 l_sys_MOB=sys_data["l_sys_MOB"],
                 etage=sys_data["etage"],
                 Xg=sys_data["Xg"],
@@ -1684,6 +1712,8 @@ class MOB(Batiment):
             origin_sys = self.data[sys_data["etage"]][sys_name]
             origin_sys["X origine"] = x_origin * si.m
             origin_sys["Y origine"] = y_origin * si.m
+            if gable:
+                origin_sys["Pignon"] = pignon_mode
             for wall_data in sys_data["walls"]:
                 sides = {p["position_panel"] for p in wall_data["panels"]}
                 ext, inte = "Extérieur" in sides, "Intérieur" in sides
@@ -1704,13 +1734,24 @@ class MOB(Batiment):
                 )
                 keys = {}
                 for panel in wall_data["panels"]:
+                    zs = panel.get("z_positions") or [panel.get("z_panel") or 0.0]
+                    z0 = min(float(z) for z in zs) / 1000
+                    h_panel, h_ref = panel["h_panel"], None
+                    if h_cut is not None:
+                        # Pignon à diaphragme d'étage : panneau recoupé à la hauteur de l'égout.
+                        if z0 >= h_cut - 1e-3:
+                            continue
+                        h_panel = min(h_panel, (h_cut - z0) * 1000)
+                    elif gable:
+                        h_ref = (z0 * 1000 + h_panel) if h_panel else None
                     keys[panel["key"]] = self.add_panel_to_wall(
                         wall_name,
-                        h_panel=panel["h_panel"],
+                        h_panel=h_panel,
                         b_panel=panel["b_panel"],
                         number=panel["number"],
                         position_panel=panel["position_panel"],
                         on_top_of=keys.get(panel.get("on_top_of")),
+                        h_ref=h_ref,
                     )
                     epaisseur = self._val(self._connecteurs[panel["position_panel"]].beam_1.b) * 1e3
                     if panel.get("thickness") and abs(panel["thickness"] - epaisseur) > 0.5:
@@ -2061,7 +2102,7 @@ class MOB(Batiment):
                         # c_i = b_i / (h/2) avec h la hauteur du mur (EN 1995-1-1 éq. 9.22).
                         F_f_Rd, c_i, coef_double_panel = self._FivRd(
                             panel["Largeur"],
-                            sys_wall["Hauteur du système de mur"],
+                            panel.get("Hauteur de référence") or sys_wall["Hauteur du système de mur"],
                             couturage_rive,
                             F_f_Rk,
                             self.COEFF_DOUBLE_PANEL[panel["Panneau double"]],
