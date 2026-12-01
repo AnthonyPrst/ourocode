@@ -22,6 +22,8 @@ Règles de conversion (voir ``build_mob_export``) :
       individuelles ``x_positions``/``z_positions`` (mm, repère local de la paroi) ;
     - depuis la version 3, chaque paroi exporte ``wall_thickness`` (m), ses ouvertures réelles et
       les panneaux hors trumeau plein dans ``non_structural_panels`` pour la visualisation ;
+    - depuis la version 4, chaque paroi exporte son extrémité gauche ``x_origin``/``y_origin`` (m, plan,
+      mi-épaisseur), origine des positions de murs et de panneaux ;
     - une colonne de panneaux est structurale lorsqu'elle est verticalement continue sur au moins
       ``min_vertical_coverage`` de la hauteur de la paroi, ce qui accepte les retraits de rive et
       les continuités de plancher sans compter les linteaux isolés.
@@ -36,7 +38,7 @@ import json
 import math
 
 FORMAT = "ourocode.MOB.cadwork"
-VERSION = 3
+VERSION = 4
 
 # Options par défaut, modifiables en tête de script ou via build_mob_export(options=...)
 DEFAULT_OPTIONS = {
@@ -49,6 +51,9 @@ DEFAULT_OPTIONS = {
     "tolerance": 20.0,
     # Longueur minimale (mm) d'un trumeau conservé.
     "min_wall_length": 100.0,
+    # Hauteur minimale (mm) d'une paroi contreventante : les parois plus basses (rives, allèges,
+    # bandeaux modélisés en paroi ossature) sont exportées pour la visualisation seulement.
+    "min_wall_height": 1000.0,
     # Fraction minimale de la hauteur de paroi couverte sans rupture verticale pour qu'une
     # colonne de panneaux soit considérée contreventante (0,8 = 80 %).
     "min_vertical_coverage": 0.8,
@@ -344,13 +349,21 @@ def build_mob_export(
             "wall_thickness": _round((f["t"][1] - f["t"][0]) / 1000),
             "Xg": _round(Xg / 1000),
             "Yg": _round(Yg / 1000),
+            "x_origin": _round(origin[0] / 1000),
+            "y_origin": _round(origin[1] / 1000),
             "alpha_sw": _round(math.degrees(math.atan2(f["u"][1], f["u"][0])) % 360, 2),
             "z_base": _round(f["z"][0] / 1000),
             "openings": openings_out,
             "non_structural_panels": non_structural,
             "walls": sub_walls,
         }
-        if sub_walls:
+        if sub_walls and H < float(opt.get("min_wall_height") or 0.0):
+            warnings.append(
+                f"Paroi {wall_by_id[wid].get('name') or wid} : hauteur {_round(H, 0)} mm inférieure à "
+                f"{opt.get('min_wall_height')} mm, non retenue en contreventement."
+            )
+            visual_systems.append(system_data)
+        elif sub_walls:
             sys_walls.append(system_data)
         else:
             warnings.append(f"Paroi {wall_by_id[wid].get('name') or wid} : aucun panneau de contreventement retenu.")
@@ -365,6 +378,38 @@ def build_mob_export(
         "ignored": ignored,
         "warnings": warnings,
     }
+
+
+def paroi_origin(sys_data: dict) -> tuple:
+    """Extrémité gauche en plan (m) d'une paroi exportée.
+
+    Exports v4 : ``x_origin``/``y_origin``. Exports antérieurs : déduite de ``Xg``/``Yg``, centre
+    pondéré par la largeur de chaque panneau structural physique (même pondération que l'export).
+    """
+    if sys_data.get("x_origin") is not None and sys_data.get("y_origin") is not None:
+        return float(sys_data["x_origin"]), float(sys_data["y_origin"])
+    a = math.radians(float(sys_data.get("alpha_sw") or 0.0))
+    u = (math.cos(a), math.sin(a))
+    weights = []
+    for wall in sys_data.get("walls", []):
+        for panel in wall.get("panels", []):
+            b = float(panel.get("b_panel") or 0.0) / 1000
+            xs = panel.get("x_positions")
+            if not isinstance(xs, list) or not xs:
+                weights = None
+                break
+            weights.extend((b, float(x) / 1000 + b / 2) for x in xs)
+        if weights is None:
+            break
+    if not weights:
+        # Export v1 : positions de panneaux inconnues, pondération par la longueur des murs.
+        weights = [
+            (float(w.get("l_MOB") or 0.0), float(w.get("position") or 0.0) + float(w.get("l_MOB") or 0.0) / 2)
+            for w in sys_data.get("walls", [])
+        ]
+    total = sum(w for w, _ in weights)
+    xc = sum(w * c for w, c in weights) / total if total else float(sys_data.get("l_sys_MOB") or 0.0) / 2
+    return float(sys_data.get("Xg") or 0.0) - xc * u[0], float(sys_data.get("Yg") or 0.0) - xc * u[1]
 
 
 def _mid_plan(frame):

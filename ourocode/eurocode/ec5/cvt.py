@@ -509,15 +509,28 @@ class MOB(Batiment):
         by_floor = {e: [w for w, v in walls.items() if v[0] == e] for e in order}
         lengths = {w: self._val(self.data_walls[w]["Longueur"]) for w in walls}
 
-        def covering(wall_name, etage):
+        K_raw = getattr(self, "_Kser_walls_raw", None)
+        if K_raw is None:
+            K_raw = self.data_Kser_walls["Kser mur"]
+
+        def overlapping(wall_name, etage, bracing_only=False):
             _, alpha, p0, p1, _ = walls[wall_name]
             out = []
             for other in by_floor.get(etage, []):
+                if bracing_only and not self._val(K_raw.get(other, 0)):
+                    continue
                 _o_etage, o_alpha, o0, o1, _ = walls[other]
                 overlap, sign = self._overlap((alpha, p0, p1), (o_alpha, o0, o1))
-                if overlap >= self.RECOUVREMENT_MIN * min(lengths[wall_name], lengths[other]) - 1e-9:
+                if overlap > 1e-6:
                     out.append((other, overlap, sign))
             return out
+
+        def covering(wall_name, etage, bracing_only=False):
+            # Le mur doit être recouvert sur au moins RECOUVREMENT_MIN de SA longueur : un trumeau étroit
+            # sous une large ouverture ne suffit pas à porter le mur supérieur.
+            out = overlapping(wall_name, etage, bracing_only)
+            total = sum(o for _, o, _ in out)
+            return out if total >= self.RECOUVREMENT_MIN * lengths[wall_name] - 1e-9 else []
 
         def paroi_above(wall_name, etage):
             _, alpha, p0, p1, _ = walls[wall_name]
@@ -529,29 +542,38 @@ class MOB(Batiment):
         self.data_continuity = pd.DataFrame(columns=["Étage", "Continu", "Motif", "Murs inférieurs"], dtype=object)
         self.data_continuity.index.name = "Mur"
         self._wall_transfers = {}
+        self._wall_supports = {}
         for i, etage in enumerate(order):
             for wall_name in by_floor[etage]:
                 motif = ""
                 for below in order[:i]:
-                    if not covering(wall_name, below):
-                        motif = f"aucun mur porteur à l'étage {below}"
+                    if not covering(wall_name, below, bracing_only=True):
+                        motif = f"aucun mur contreventant porteur à l'étage {below}"
                         break
                 if not motif:
                     for above in order[i + 1 :]:
                         if paroi_above(wall_name, above) and not covering(wall_name, above):
                             motif = f"ouverture au-dessus à l'étage {above}"
                             break
-                below_walls = covering(wall_name, order[i - 1]) if i > 0 else []
+                # Le cisaillement descend dans tous les murs contreventants recouverts (au prorata), même si le
+                # recouvrement est insuffisant pour la continuité : sans continuité imposée, le mur reste actif.
+                below_walls = (
+                    overlapping(wall_name, order[i - 1], bracing_only=True) or overlapping(wall_name, order[i - 1])
+                    if i > 0
+                    else []
+                )
                 total = sum(o for _, o, _ in below_walls)
                 self._wall_transfers[wall_name] = [(w, o / total, sg) for w, o, sg in below_walls] if total else []
+                # Appuis verticaux bruts (charges G, vent ascendant), indépendants du statut contreventant.
+                supports = overlapping(wall_name, order[i - 1]) if i > 0 else []
+                total_s = sum(o for _, o, _ in supports)
+                self._wall_supports[wall_name] = [(w, o / total_s, sg) for w, o, sg in supports] if total_s else []
                 self.data_continuity.loc[wall_name] = [
                     etage,
                     not motif,
                     motif,
                     ", ".join(w for w, _, _ in below_walls) or ("fondations" if i == 0 else ""),
                 ]
-        # Appuis verticaux bruts (vent ascendant), indépendants du statut contreventant des murs inférieurs.
-        self._wall_supports = {w: list(t) for w, t in self._wall_transfers.items()}
         # Les efforts ne descendent que dans des murs contreventants (continus jusqu'aux fondations).
         continuous = set(self.data_continuity.index[self.data_continuity["Continu"].astype(bool)])
         for wall_name, transfers in self._wall_transfers.items() if self.continuite_verticale else ():
@@ -778,7 +800,9 @@ class MOB(Batiment):
         if not hasattr(self, "data_continuity") or not continuite_verticale:
             self.vertical_continuity(floors)
         self._init_loads_frames()
-        tr_ELU, tr_ELS, tr_Ft, tr_w = {}, {}, {}, {}
+        tr_ELU, tr_ELS, tr_Ft, tr_w, tr_g = {}, {}, {}, {}, {}
+        self.data_g_k_walls = pd.DataFrame(columns=["Étage", "g,k tête", "g,k cumulée"], dtype=object)
+        self.data_g_k_walls.index.name = "Mur"
         if Fw_up_Ed:
             for wall_name, row in self.distribute_roof_uplift(Fw_up_Ed, XFw_up, YFw_up, order[-1]).iterrows():
                 # Charge uniforme équivalente à la réaction de l'extrémité la plus chargée : w + Δw/6.
@@ -816,12 +840,18 @@ class MOB(Batiment):
                         Fv = own + tr * si.N
                     F_ELS_tr_sys += tr_ELS.get(wall_name, 0.0)
                     h = sys_wall["Hauteur du système de mur"]
-                    # Soulèvement brut transmis vers le bas : g_k_lin est déjà cumulée par étage,
-                    # la retrancher à chaque niveau compterait deux fois les charges supérieures.
+                    # Soulèvement brut transmis vers le bas ; la charge G stabilisante est cumulée
+                    # (tête du mur + charges descendues des murs supérieurs) et retranchée une
+                    # seule fois à chaque niveau.
                     Ft_brut = abs(Fv) * h / wall["Longueur"] + tr_Ft.get(wall_name, 0) * si.N
                     Ft = Ft_brut
-                    if wall.get("Charge linéique G") or wall.get("Charge linéique vent ascendante"):
-                        Ft = Ft - self._vertical_line_relief(wall)
+                    g_head = self._val(wall.get("Charge linéique G") or 0)  # N/m
+                    g_cum = g_head + tr_g.get(wall_name, 0.0)
+                    self.data_g_k_walls.loc[wall_name] = [
+                        etage, g_head * si.N / si.m, g_cum * si.N / si.m
+                    ]
+                    if g_cum or wall.get("Charge linéique vent ascendante"):
+                        Ft = Ft - self._vertical_line_relief(wall, g_cum * si.N / si.m)
                     w_up = tr_w.get(wall_name, 0.0)  # vent ascendant de toiture transmis, N/m
                     if w_up:
                         Ft = Ft + w_up * wall["Longueur"] / 2 * si.N / si.m
@@ -840,6 +870,10 @@ class MOB(Batiment):
                         tr_ELU[below] = tr_ELU.get(below, 0) + sign * ratio * self._val(Fv)
                         tr_ELS[below] = tr_ELS.get(below, 0.0) + sign * ratio * F_ELS
                         tr_Ft[below] = tr_Ft.get(below, 0) + self._val(Ft_brut)
+                    if g_cum:
+                        for below, ratio, _sign in self._wall_supports.get(wall_name, []):
+                            l_below = self._val(self.data_walls[below]["Longueur"])
+                            tr_g[below] = tr_g.get(below, 0.0) + g_cum * self._val(wall["Longueur"]) * ratio / l_below
                     if w_up:
                         supports = self._wall_supports.get(wall_name, [])
                         for below, ratio, _sign in supports:
@@ -987,6 +1021,10 @@ class MOB(Batiment):
         xc = float(np.average(centers, weights=weights)) if centers and sum(weights) > 0 else 0
         Xg, Yg = self._val(sys_wall.get("Xg", 0)), self._val(sys_wall.get("Yg", 0))
         ox, oy = Xg - xc * ux, Yg - xc * uy
+        if sys_wall.get("X origine") is not None and sys_wall.get("Y origine") is not None:
+            # Origine exportée par Cadwork : Xg y est pondéré par les largeurs de panneaux,
+            # le recentrage par les raideurs décalerait les murs en plan.
+            ox, oy = self._val(sys_wall["X origine"]), self._val(sys_wall["Y origine"])
 
         def to_global(t):
             return ox + t * ux, oy + t * uy
@@ -1424,8 +1462,9 @@ class MOB(Batiment):
         """Ajoute un panneau de contreventement à un mur interne.
 
         Les panneaux sont nommés automatiquement {wall_name}_P1, {wall_name}_P2, …
-        Un panneau est automatiquement marqué non contreventant si son rapport
-        hauteur/largeur (ou largeur/hauteur) dépasse 4 (EN 1995-1-1 §9.2.4.2).
+        Un panneau est automatiquement marqué non contreventant si sa largeur est inférieure
+        au quart de la hauteur du mur (h/b > 4, EN 1995-1-1 §9.2.4.2) : la hauteur du mur est
+        retenue même pour un panneau empilé ou recoupé au bord d'une ouverture.
         Les panneaux empilés verticalement (on_top_of) sont traités en série de raideur.
 
         Args:
@@ -1468,13 +1507,12 @@ class MOB(Batiment):
             "Largeur": b_panel * si.mm,
         }
 
-        # On test si le panneau est contreventant
-        if h_panel > b_panel:
-            if h_panel / 4 > b_panel:
-                panel["Contreventement"] = False
-        else:
-            if b_panel / 4 > h_panel:
-                panel["Contreventement"] = False
+        # EN 1995-1-1 §9.2.4.2 : un panneau de largeur b < h/4 n'est pas contreventant, h étant la hauteur
+        # du mur (et non du panneau) pour les panneaux empilés ou les largeurs résiduelles recoupées au bord
+        # d'une ouverture. Les bandes horizontales b > 4h (compléments de hauteur, rives) sont aussi exclues.
+        h_wall = self._val(self.data[etage_found][sys_name]["Hauteur du système de mur"]) * 1e3
+        if b_panel < max(h_wall, h_panel) / 4 or h_panel < b_panel / 4:
+            panel["Contreventement"] = False
 
         if on_top_of:
             panel["On top of"] = on_top_of
@@ -1498,7 +1536,7 @@ class MOB(Batiment):
                     if (
                         ("Ff,Rk ext" in wall_data)
                         and ("Ff,Rk int" in wall_data)
-                        and (wall_data["Ff,Rk ext"] != wall_data["Ff,Rk int"])
+                        and (wall_data["Ff,Rk ext"] == wall_data["Ff,Rk int"])
                     ):
                         panel["Panneau double"] = "Panneau et organe identiques"
             else:
@@ -1554,6 +1592,7 @@ class MOB(Batiment):
         Kser_int: si.N / si.mm = None,
         g_k_lin: si.kN / si.m = 0,
         w_up_lin: si.kN / si.m = 0,
+        g_k_lin_etages: dict | None = None,
     ) -> dict:
         """Importe les MOB exportés depuis Cadwork 3D et régénère add_sys_wall / add_wall_to_sys / add_panel_to_wall.
 
@@ -1584,6 +1623,11 @@ class MOB(Batiment):
                 pour cette paroi. Defaults to 0.
             w_up_lin (float, optional): Charge linéique ascendante de vent ELU en kN/m appliquée aux murs
                 importés (voir add_wall_to_sys). Une clé "w_up_lin" d'une paroi du JSON la remplace. Defaults to 0.
+            g_k_lin_etages (dict, optional): Charge permanente caractéristique en tête des murs par étage,
+                {etage: kN/m} (plancher ou toiture porté par les murs de l'étage, sans les étages supérieurs :
+                calculate_building_loads descend et cumule les charges des murs supérieurs). Remplace g_k_lin
+                pour les étages renseignés ; une clé "g_k_lin" d'une paroi du JSON reste prioritaire.
+                Defaults to None.
 
         Returns:
             dict: Correspondance {nom du système de mur ourocode: nom de la paroi Cadwork}.
@@ -1592,7 +1636,7 @@ class MOB(Batiment):
             ValueError: Si le fichier n'est pas un export Cadwork ourocode, ou si des panneaux
                 sont présents sur une face sans connecteur défini.
         """
-        from ourocode.eurocode.ec5.cadwork.ourocode_export_mob import FORMAT
+        from ourocode.eurocode.ec5.cadwork.ourocode_export_mob import FORMAT, paroi_origin
 
         data = super().load_data(type_data="JSON", path=path)
         if data.get("format") != FORMAT:
@@ -1619,7 +1663,8 @@ class MOB(Batiment):
                     sys_data["h_etage"],
                 )
             g_k_sys = sys_data.get("g_k_lin")
-            g_k_sys = g_k_lin if g_k_sys is None else g_k_sys
+            if g_k_sys is None:
+                g_k_sys = (g_k_lin_etages or {}).get(sys_data["etage"], g_k_lin)
             w_up_sys = sys_data.get("w_up_lin")
             w_up_sys = w_up_lin if w_up_sys is None else w_up_sys
             sys_name = self.add_sys_wall(
@@ -1633,6 +1678,12 @@ class MOB(Batiment):
                 z_base=sys_data.get("z_base"),
             )
             mapping[sys_name] = sys_data.get("name") or str(sys_data.get("cadwork_id"))
+            # Extrémité gauche réelle de la paroi : Xg exporté est pondéré par les largeurs de panneaux,
+            # le recentrer par les raideurs décalerait les murs en plan (continuité verticale, vue en plan).
+            x_origin, y_origin = paroi_origin(sys_data)
+            origin_sys = self.data[sys_data["etage"]][sys_name]
+            origin_sys["X origine"] = x_origin * si.m
+            origin_sys["Y origine"] = y_origin * si.m
             for wall_data in sys_data["walls"]:
                 sides = {p["position_panel"] for p in wall_data["panels"]}
                 ext, inte = "Extérieur" in sides, "Intérieur" in sides
@@ -1881,9 +1932,13 @@ class MOB(Batiment):
         F_iv_Rd = (1.2 * coef_double_panel * F_f_Rd * b_i * c_i) / s
         return F_iv_Rd, c_i, coef_double_panel
 
-    def _vertical_line_relief(self, wall: dict):
-        """Réduction du soulèvement par les charges linéiques : (GAMMA_G_INF·g_k − w_up)·l/2 (négative si le vent l'emporte)."""
-        q = self.GAMMA_G_INF * (wall.get("Charge linéique G") or 0 * si.kN / si.m)
+    def _vertical_line_relief(self, wall: dict, g_k=None):
+        """Réduction du soulèvement par les charges linéiques : (GAMMA_G_INF·g_k − w_up)·l/2 (négative si le vent l'emporte).
+
+        g_k remplace la charge en tête du mur (ex. charge cumulée des étages supérieurs).
+        """
+        g_k = wall.get("Charge linéique G") if g_k is None else g_k
+        q = self.GAMMA_G_INF * (g_k or 0 * si.kN / si.m)
         q = q - (wall.get("Charge linéique vent ascendante") or 0 * si.kN / si.m)
         return q * wall["Longueur"] / 2
 
@@ -2003,9 +2058,10 @@ class MOB(Batiment):
                             K_mod = sqrt(con.beam_1._get_k_mod("Instantanee") * con.beam_2._get_k_mod("Instantanee"))
 
                         # Calcul de la valeur de calcul (design) de la capacité résistante d'un panneau au contreventement
+                        # c_i = b_i / (h/2) avec h la hauteur du mur (EN 1995-1-1 éq. 9.22).
                         F_f_Rd, c_i, coef_double_panel = self._FivRd(
                             panel["Largeur"],
-                            panel["Hauteur"],
+                            sys_wall["Hauteur du système de mur"],
                             couturage_rive,
                             F_f_Rk,
                             self.COEFF_DOUBLE_PANEL[panel["Panneau double"]],

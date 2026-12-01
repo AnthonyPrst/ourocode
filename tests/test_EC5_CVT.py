@@ -531,6 +531,22 @@ class TestMOB:
         k_wall = mob_instance.data_Kser_walls.loc[wall_name, "Kser mur"]
         assert k_wall == 0
 
+    def test_contreventement_teste_sur_la_hauteur_du_mur(self, mob_instance):
+        """h/b > 4 évalué avec la hauteur du mur : panneau empilé étroit exclu, bande horizontale b > 4h exclue."""
+        sys_name = mob_instance.add_sys_wall(h_etage=3.0, h_sys_MOB=2.7, l_sys_MOB=5.0, etage="RDC")
+        wall_name = mob_instance.add_wall_to_sys(sys_name=sys_name, position=0.0, l_MOB=3.0)
+        bottom = mob_instance.add_panel_to_wall(wall_name, h_panel=1350, b_panel=600, position_panel="Extérieur")
+        top = mob_instance.add_panel_to_wall(
+            wall_name, h_panel=1350, b_panel=600, position_panel="Extérieur", on_top_of=bottom
+        )
+        wide = mob_instance.add_panel_to_wall(wall_name, h_panel=1250, b_panel=2800, position_panel="Extérieur")
+        strip = mob_instance.add_panel_to_wall(wall_name, h_panel=100, b_panel=1196, position_panel="Extérieur")
+        panels = mob_instance.data["RDC"][sys_name]["Murs"][wall_name]["Panneaux"]
+        assert panels[bottom]["Contreventement"] is False
+        assert panels[top]["Contreventement"] is False
+        assert panels[wide]["Contreventement"] is True
+        assert panels[strip]["Contreventement"] is False
+
     def test_stacked_panels_processed(self, mob_instance):
         """Les panneaux empilés (on_top_of) sont traités via la raideur équivalente sans double comptage."""
         etage = "RDC"
@@ -854,14 +870,34 @@ class TestMOBMultiEtages:
         expected = max(4.5e3 * 2.5 / 2.4 + Ft_r1 - 0.9 * 20e3 * 2.4 / 2, 0)
         assert np.isclose(loads.loc[f"{rdc[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value, expected)
 
-    def test_charge_permanente_non_comptee_deux_fois(self, mob):
+    def test_recouvrement_rapporte_au_mur_superieur(self, mob):
+        # Le mur R+1 (1,0 → 3,4 m) ne repose que sur 1,0 m d'un trumeau RDC (2,4 → 3,8 m) : < 50 % de 2,4 m.
+        self._floor(mob, "RDC", walls_x=((2.4, 1.4),))
+        r1 = self._floor(mob, "R+1")
+        mob.calculate_building_loads({"R+1": {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5}})
+        row = mob.data_continuity.loc[f"{r1[0]}_W1"]
+        assert not row["Continu"] and "aucun mur contreventant porteur" in row["Motif"]
+        # Sans continuité imposée, le mur R+1 reste actif et son cisaillement descend au RDC.
+        loads = mob.calculate_building_loads(
+            {"R+1": {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5}}, continuite_verticale=False
+        )
+        assert np.isclose(
+            loads.loc["S1_W1", "Fv,Ed,i ELU"].value, loads.loc[f"{r1[0]}_W1", "Fv,Ed,i ELU"].value
+        )
+
+    def test_charge_permanente_en_tete_cumulee_par_etage(self, mob):
+        # G saisie en tête des murs de chaque étage : le RDC reçoit sa charge + celle descendue du R+1.
         rdc = self._floor(mob, "RDC", g_k_lin=6)
         r1 = self._floor(mob, "R+1", g_k_lin=2)
         loads = mob.calculate_building_loads({"R+1": {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5}})
         brut_r1 = 4.5e3 * 2.5 / 2.4
         assert np.isclose(loads.loc[f"{r1[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value, brut_r1 - 0.9 * 2e3 * 1.2)
-        expected = 4.5e3 * 2.5 / 2.4 + brut_r1 - 0.9 * 6e3 * 1.2
+        expected = 4.5e3 * 2.5 / 2.4 + brut_r1 - 0.9 * (6e3 + 2e3) * 1.2
         assert np.isclose(loads.loc[f"{rdc[0]}_W1", "Ft,Ed,i ELU (soulèvement)"].value, expected)
+        g = mob.data_g_k_walls
+        assert np.isclose(g.loc[f"{rdc[0]}_W1", "g,k tête"].value, 6e3)
+        assert np.isclose(g.loc[f"{rdc[0]}_W1", "g,k cumulée"].value, 8e3)
+        assert np.isclose(g.loc[f"{r1[0]}_W1", "g,k cumulée"].value, 2e3)
 
     def test_excentricite_cumul_en_valeur_absolue(self, mob):
         rdc = self._floor(mob, "RDC")
