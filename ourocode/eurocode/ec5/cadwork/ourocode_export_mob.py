@@ -22,6 +22,9 @@ Règles de conversion (voir ``build_mob_export``) :
       individuelles ``x_positions``/``z_positions`` (mm, repère local de la paroi) ;
     - depuis la version 3, chaque paroi exporte ``wall_thickness`` (m), ses ouvertures réelles et
       les panneaux hors trumeau plein dans ``non_structural_panels`` pour la visualisation ;
+    - depuis la version 5, les parois pignon (triangle, trapèze) exportent ``gable``, ``h_left``/``h_right``
+      et ``top_profile`` (m, repère de la paroi) ; la continuité verticale des panneaux est jugée sur la
+      hauteur locale de la paroi au droit du panneau ;
     - depuis la version 4, chaque paroi exporte son extrémité gauche ``x_origin``/``y_origin`` (m, plan,
       mi-épaisseur), origine des positions de murs et de panneaux ;
     - une colonne de panneaux est structurale lorsqu'elle est verticalement continue sur au moins
@@ -38,7 +41,7 @@ import json
 import math
 
 FORMAT = "ourocode.MOB.cadwork"
-VERSION = 4
+VERSION = 5
 
 # Options par défaut, modifiables en tête de script ou via build_mob_export(options=...)
 DEFAULT_OPTIONS = {
@@ -246,6 +249,9 @@ def build_mob_export(
     for wid, f in frames.items():
         L = f["s"][1] - f["s"][0]
         H = f["z"][1] - f["z"][0]
+        profile = _top_profile(f, tol)
+        gable = abs(profile[0][1] - profile[-1][1]) > tol or len(profile) > 2
+        h_eave = min(profile[0][1], profile[-1][1])
         hole_intervals = [h["s"] for h in holes[wid]]
         segments = [
             (a, b)
@@ -294,8 +300,12 @@ def build_mob_export(
             pos1 = max(p["s"][1] for p in inside)
             panels_out, rejected = _group_panels(
                 inside, warnings, wall_by_id[wid].get("name"), tol,
-                z_base=f["z"][0], wall_height=H,
-                min_coverage=float(opt.get("min_vertical_coverage") or 0.8))
+                z_base=f["z"][0],
+                # Pignon : continuité jugée jusqu'à l'égout (mode diaphragme d'étage) ; la couverture du
+                # rampant est exportée à part pour le mode « Rampant contreventant ».
+                wall_height=(lambda s, pr=profile, he=h_eave: min(_height_at(pr, s), he)) if gable else H,
+                min_coverage=float(opt.get("min_vertical_coverage") or 0.8),
+                full_height=(lambda s, pr=profile: _height_at(pr, s)) if gable else None)
             rejected_pieces.extend(rejected)
             if not panels_out:
                 continue
@@ -345,6 +355,10 @@ def build_mob_export(
             "etage": f["storey"],
             "h_etage": _round(storeys.get(f["storey"]) or H / 1000),
             "h_sys_MOB": _round(H / 1000),
+            "gable": gable,
+            "h_left": _round(profile[0][1] / 1000),
+            "h_right": _round(profile[-1][1] / 1000),
+            "top_profile": [[_round(s / 1000), _round(h / 1000)] for s, h in profile],
             "l_sys_MOB": _round(L / 1000),
             "wall_thickness": _round((f["t"][1] - f["t"][0]) / 1000),
             "Xg": _round(Xg / 1000),
@@ -436,18 +450,59 @@ def _vertical_chains(col, tol):
     return chains
 
 
+def _top_profile(frame, tol):
+    """Profil supérieur de la paroi [(s, h)] en mm depuis son extrémité gauche et sa base."""
+    s0, s1 = frame["s"]
+    z0 = frame["z"][0]
+    pts = []
+    for v in frame["vertices"]:
+        s = _dot2((v[0] - frame["p0"][0], v[1] - frame["p0"][1]), frame["u"]) - s0
+        pts.append((s, v[2] - z0))
+    L = s1 - s0
+
+    def edge(target):
+        near = [h for s, h in pts if abs(s - target) <= tol]
+        return max(near) if near else max(h for _, h in pts)
+
+    h_left, h_right = edge(0.0), edge(L)
+    top = max(h for _, h in pts)
+    profile = [(0.0, h_left)]
+    if top > max(h_left, h_right) + tol:
+        crest = sorted(s for s, h in pts if h >= top - tol)
+        profile.extend([(crest[0], top), (crest[-1], top)] if crest[-1] - crest[0] > tol else [(crest[0], top)])
+    profile.append((L, h_right))
+    return profile
+
+
+def _height_at(profile, s):
+    """Hauteur locale (mm) du profil supérieur à l'abscisse s."""
+    if s <= profile[0][0]:
+        return profile[0][1]
+    for (sa, ha), (sb, hb) in itertools.pairwise(profile):
+        if sa <= s <= sb:
+            return ha if sb - sa < 1e-9 else ha + (hb - ha) * (s - sa) / (sb - sa)
+    return profile[-1][1]
+
+
 def _covers_wall_height(chain, wall_height, tol, min_coverage):
-    """Chaîne verticale continue couvrant suffisamment la hauteur de la paroi."""
+    """Chaîne verticale continue couvrant suffisamment la hauteur (locale, si callable) de la paroi."""
     if wall_height is None:
         return True
     if not chain:
         return False
+    if callable(wall_height):
+        wall_height = wall_height(sum((p["s"][0] + p["s"][1]) / 2 for p in chain) / len(chain))
     span = max(p["z"][1] for p in chain) - min(p["z"][0] for p in chain)
     return span + tol >= wall_height * min_coverage
 
 
-def _group_panels(panels, warnings, wall_label, tol, z_base=0.0, wall_height=None, min_coverage=0.8):
-    """Regroupe les panneaux structuraux d'un trumeau et renvoie aussi les panneaux hors pleine hauteur."""
+def _group_panels(panels, warnings, wall_label, tol, z_base=0.0, wall_height=None, min_coverage=0.8,
+                  full_height=None):
+    """Regroupe les panneaux structuraux d'un trumeau et renvoie aussi les panneaux hors pleine hauteur.
+
+    ``full_height`` (pignon) : profil complet du rampant ; chaque panneau reçoit ``covers_rampant``,
+    vrai si sa pile couvre aussi la hauteur locale sous le rampant.
+    """
     out, rejected = [], []
     for side in ("Extérieur", "Intérieur"):
         columns = []
@@ -468,9 +523,11 @@ def _group_panels(panels, warnings, wall_label, tol, z_base=0.0, wall_height=Non
                 if not _covers_wall_height(chain, wall_height, tol, min_coverage):
                     rejected.extend(chain)
                     continue
+                covers = (_covers_wall_height(chain, full_height, tol, min_coverage)
+                          if full_height is not None else None)
                 if len(chain) == 1:
                     p = chain[0]
-                    key = (round(p["h"]), round(p["b"]), round(p["thickness"], 1), p.get("material"))
+                    key = (round(p["h"]), round(p["b"]), round(p["thickness"], 1), p.get("material"), covers)
                     singles.setdefault(key, []).append(p)
                     continue
                 if len(chain) > 2:
@@ -479,20 +536,20 @@ def _group_panels(panels, warnings, wall_label, tol, z_base=0.0, wall_height=Non
                     )
                 below = None
                 for i, p in enumerate(chain):
-                    entry = _panel_entry([p], side, z_base=z_base)
+                    entry = _panel_entry([p], side, z_base=z_base, covers=covers)
                     if i == 1:
                         entry["on_top_of"] = below
                     out.append(entry)
                     below = entry["key"]
-        for group in singles.values():
-            out.append(_panel_entry(group, side, z_base=z_base))
+        for key, group in singles.items():
+            out.append(_panel_entry(group, side, z_base=z_base, covers=key[-1]))
     return out, rejected
 
 
-def _panel_entry(group, side, z_base=0.0):
+def _panel_entry(group, side, z_base=0.0, covers=None):
     p = group[0]
     piece_suffix = f"_{p['piece_index']}" if p.get("piece_count", 1) > 1 else ""
-    return {
+    entry = {
         "key": f"cw{p['id']}{piece_suffix}",
         "cadwork_ids": [g["id"] for g in group],
         "position_panel": side,
@@ -511,6 +568,9 @@ def _panel_entry(group, side, z_base=0.0):
         "z_positions": [_round(g["z"][0] - z_base, 1) for g in group],
         "on_top_of": None,
     }
+    if covers is not None:
+        entry["covers_rampant"] = bool(covers)
+    return entry
 
 
 # ----------------------------------------------------------------------

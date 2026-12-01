@@ -177,7 +177,7 @@ class TestCadworkExport:
 
     def test_wall_thickness_openings_and_non_structural_panel_exported(self, export):
         sud = _by_name(export)["Sud"]
-        assert export["version"] == 4
+        assert export["version"] == 5
         assert sud["wall_thickness"] == pytest.approx(0.2)
         assert sud["openings"] == [{"position": 4.1, "length": 1.2, "z_position": 0.9, "height": 1.2}]
         assert [p["cadwork_ids"] for p in sud["non_structural_panels"]] == [[120]]
@@ -358,6 +358,78 @@ class TestLoadCadworkData:
         w = mob.add_wall_to_sys(s, position=0, l_MOB=1.25, couturage_int_rive=150, couturage_int_inter=300)
         p = mob.add_panel_to_wall(w, h_panel=2700, b_panel=1250, position_panel="Extérieur")
         assert mob.data_panels[p]["Panneau double"] == "Panneau et organe identiques"
+
+    @staticmethod
+    def _gable_export():
+        def prism(profile, y0, y1):
+            return [(x, y, z) for x, z in profile for y in (y0, y1)]
+
+        gable = [(0, 0), (6000, 0), (6000, 2500), (3000, 4500), (0, 2500)]
+        walls = [
+            {"id": 1, "name": "Pignon", "storey": "R+1", "xl": (1, 0, 0), "vertices": prism(gable, -100, 100)},
+            {"id": 2, "name": "Refend", "storey": "R+1", "xl": (0, 1, 0),
+             "vertices": box(2900, 3100, 100, 5000, 0, 2500)},
+        ]
+        panels = [
+            {"id": 10, "name": "OSB", "vertices": box(0, 1200, -112, -100, 0, 2500)},
+            {"id": 11, "name": "OSB", "vertices": box(1200, 2400, -112, -100, 0, 3700)},
+            {"id": 12, "name": "OSB", "vertices": box(2900, 3100, 112, 100, 0, 2500)},
+            # Jusqu'à l'égout seulement : contreventant en diaphragme d'étage, pas en rampant.
+            {"id": 13, "name": "OSB", "vertices": box(3600, 4800, -112, -100, 0, 2500)},
+            # Entièrement au-dessus de l'égout et dépassant les panneaux bas.
+            {"id": 14, "name": "OSB", "vertices": box(4800, 5400, -112, -100, 2500, 4500)},
+        ]
+        return cw.build_mob_export(walls, panels)
+
+    def test_pignon_exporte_profil_et_panneaux_hauteur_locale(self):
+        pignon = _by_name(self._gable_export())["Pignon"]
+        assert pignon["gable"] and (pignon["h_left"], pignon["h_right"]) == (2.5, 2.5)
+        assert pignon["top_profile"] == [[0.0, 2.5], [3.0, 4.5], [6.0, 2.5]]
+        # Panneau de 3,7 m au droit du rampant : continu sur la hauteur locale, donc structural.
+        panels = {p["key"]: p for w in pignon["walls"] for p in w["panels"]}
+        assert sorted(p["b_panel"] for p in panels.values()) == [200.0, 600.0, 1200.0, 1200.0, 1200.0]
+        assert {k: p["covers_rampant"] for k, p in panels.items()} == {
+            "cw10": True, "cw11": True, "cw12": False, "cw13": False, "cw14": False}
+
+    @pytest.mark.parametrize("mode, h_sys, h_second", [
+        ("Diaphragme à l'étage", 2.5, 2500), ("Rampant contreventant", 4.5, 3700)])
+    def test_pignon_modes(self, mob, tmp_path, mode, h_sys, h_second):
+        path = tmp_path / "cadwork.json"
+        path.write_text(json.dumps(self._gable_export()), encoding="utf-8")
+        mob.load_cadwork_data(str(path), pignon=mode)
+        sys_wall = mob.data["R+1"]["S1"]
+        assert sys_wall["Pignon"] == mode
+        assert sys_wall["Hauteur du système de mur"] == h_sys * si.m
+        second = mob.data_panels["S1_W1_P2"]
+        assert second["Hauteur"] == h_second * si.mm and second["Contreventement"] is True
+        assert ("Hauteur de référence" in second) is (mode == "Rampant contreventant")
+        # Panneau au-dessus de l'égout écarté : la longueur du mur (bras de levier) n'en tient pas compte.
+        rampant = mode == "Rampant contreventant"
+        wall = mob.data_walls["S1_W1"]
+        assert wall["Longueur"] == (2.4 if rampant else 4.8) * si.m
+        mob.get_Kser_wall()
+
+    def test_pignon_triangulaire_sans_egout_non_contreventant(self, mob, tmp_path):
+        def prism(profile, y0, y1):
+            return [(x, y, z) for x, z in profile for y in (y0, y1)]
+
+        walls = [
+            {"id": 1, "name": "Triangle", "storey": "R+1", "xl": (1, 0, 0),
+             "vertices": prism([(0, 0), (6000, 0), (3000, 2000)], -100, 100)},
+            {"id": 2, "name": "Refend", "storey": "R+1", "xl": (0, 1, 0),
+             "vertices": box(2900, 3100, 100, 5000, 0, 2500)},
+        ]
+        panels = [
+            {"id": 10, "name": "OSB", "vertices": box(2000, 4000, -112, -100, 0, 1800)},
+            {"id": 12, "name": "OSB", "vertices": box(3100, 3112, 100, 3100, 0, 2500)},
+        ]
+        export = cw.build_mob_export(walls, panels)
+        tri = _by_name(export)["Triangle"]
+        assert tri["gable"] and (tri["h_left"], tri["h_right"]) == (0.0, 0.0)
+        path = tmp_path / "cadwork.json"
+        path.write_text(json.dumps(export), encoding="utf-8")
+        mob.load_cadwork_data(str(path))
+        assert len(mob.data["R+1"]) == 1
 
     def test_taux_nul_pour_systeme_sans_raideur(self):
         assert EC5.MOB._ratio_percent(float("nan") * si.kN, 0 * si.kN) == float("inf")
