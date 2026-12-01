@@ -282,3 +282,10 @@ class TestResultantesFwZones:
         res = Vent.resultantes_Fw_zones(zones, qp=1.0, cpi_values=[0.2], vertical_axis=1)["vertical"][0.2]
         assert res["Fw"] == pytest.approx(3.0)
         assert res["point"][2] == pytest.approx(70 / 3)
+
+
+def test_murs_verticaux_kredu_depend_du_sens_du_vent():
+    murs = Murs_verticaux(load_area=10, h_bat=20, d_bat=10, b_bat=15,
+                          alpha_toit=30, code_INSEE=73215, alt=400, z=20)
+    assert murs.get_K_red_U("0°") == pytest.approx(0.8875)
+    assert murs.get_K_red_U("90°") == pytest.approx(0.85 + 0.15 * ((20 / 15 - 1) / 4))

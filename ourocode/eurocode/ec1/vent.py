@@ -722,6 +722,8 @@ class Murs_verticaux(Vent):
 
             self._wind_direction[cle]["geometrie"] = self._geo()
             self._wind_direction[cle]["Cpe"] = self._Cpe(cle)
+            self.K_red_U()
+            self._wind_direction[cle]["Kred_U"] = self.Kred_U
 
             if cle == "90°":
                 self.b_bat, self.d_bat = self.d_bat, self.b_bat
@@ -806,6 +808,10 @@ class Murs_verticaux(Vent):
 
     def get_wind_dict(self) -> dict:
         return self._wind_direction
+
+    def get_K_red_U(self, dir=("0°", "90°")):
+        """Coefficient de défaut de corrélation KredU pour la direction de vent."""
+        return self._wind_direction[dir]["Kred_U"]
 
     def get_geo(self, dir=("0°", "90°")):
         """Retourne les dimensions des zones de pression pour la direction de vent donnée.
