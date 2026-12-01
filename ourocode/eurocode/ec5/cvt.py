@@ -555,7 +555,13 @@ class MOB(Batiment):
                         if paroi_above(wall_name, above) and not covering(wall_name, above):
                             motif = f"ouverture au-dessus à l'étage {above}"
                             break
-                below_walls = covering(wall_name, order[i - 1], bracing_only=True) if i > 0 else []
+                # Le cisaillement descend dans tous les murs contreventants recouverts (au prorata), même si le
+                # recouvrement est insuffisant pour la continuité : sans continuité imposée, le mur reste actif.
+                below_walls = (
+                    overlapping(wall_name, order[i - 1], bracing_only=True) or overlapping(wall_name, order[i - 1])
+                    if i > 0
+                    else []
+                )
                 total = sum(o for _, o, _ in below_walls)
                 self._wall_transfers[wall_name] = [(w, o / total, sg) for w, o, sg in below_walls] if total else []
                 # Appuis verticaux bruts (charges G, vent ascendant), indépendants du statut contreventant.

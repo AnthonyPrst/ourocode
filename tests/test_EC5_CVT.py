@@ -877,6 +877,13 @@ class TestMOBMultiEtages:
         mob.calculate_building_loads({"R+1": {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5}})
         row = mob.data_continuity.loc[f"{r1[0]}_W1"]
         assert not row["Continu"] and "aucun mur contreventant porteur" in row["Motif"]
+        # Sans continuité imposée, le mur R+1 reste actif et son cisaillement descend au RDC.
+        loads = mob.calculate_building_loads(
+            {"R+1": {"Fw_Ed_ELS": 6, "Fw_Ed_ELU": 9, "XFw": 10, "YFw": 5}}, continuite_verticale=False
+        )
+        assert np.isclose(
+            loads.loc["S1_W1", "Fv,Ed,i ELU"].value, loads.loc[f"{r1[0]}_W1", "Fv,Ed,i ELU"].value
+        )
 
     def test_charge_permanente_en_tete_cumulee_par_etage(self, mob):
         # G saisie en tête des murs de chaque étage : le RDC reçoit sa charge + celle descendue du R+1.
