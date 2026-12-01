@@ -177,7 +177,7 @@ class TestCadworkExport:
 
     def test_wall_thickness_openings_and_non_structural_panel_exported(self, export):
         sud = _by_name(export)["Sud"]
-        assert export["version"] == 3
+        assert export["version"] == 4
         assert sud["wall_thickness"] == pytest.approx(0.2)
         assert sud["openings"] == [{"position": 4.1, "length": 1.2, "z_position": 0.9, "height": 1.2}]
         assert [p["cadwork_ids"] for p in sud["non_structural_panels"]] == [[120]]
@@ -202,6 +202,23 @@ class TestCadworkExport:
         assert (right["position"], right["l_MOB"]) == (5.2, 0.8)
         keys = [p["key"] for wall in facade["walls"] for p in wall["panels"]]
         assert keys == ["cw10_1", "cw10_2"]
+
+    def test_largeur_residuelle_au_bord_ouverture_testee_h_sur_b(self, mob, tmp_path):
+        walls = [
+            {"id": 1, "name": "Facade", "storey": "RDC", "xl": (1, 0, 0),
+             "vertices": box(0, 10000, -100, 100, 0, 2700)},
+            {"id": 2, "name": "Refend", "storey": "RDC", "xl": (0, 1, 0),
+             "vertices": box(4900, 5100, 100, 4000, 0, 2700)},
+        ]
+        openings = [{"id": 50, "name": "Fenêtre", "vertices": box(4000, 5200, -100, 100, 900, 2100)}]
+        panels = [{"id": 10, "name": "OSB", "vertices": box(3500, 6000, -112, -100, 0, 2700)}]
+        path = tmp_path / "cadwork.json"
+        path.write_text(json.dumps(cw.build_mob_export(walls, panels, openings)), encoding="utf-8")
+        mob.load_cadwork_data(str(path))
+        panels = mob.data_panels
+        # 2700 / 500 = 5,4 > 4 : largeur résiduelle non contreventante ; 2700 / 800 = 3,4 : contreventante.
+        assert panels["S1_W1_P1"]["Largeur"] == 500 * si.mm and panels["S1_W1_P1"]["Contreventement"] is False
+        assert panels["S1_W2_P1"]["Largeur"] == 800 * si.mm and panels["S1_W2_P1"]["Contreventement"] is True
 
     def test_partial_height_panel_crossing_opening_stays_non_structural(self):
         walls = [{"id": 1, "name": "Facade", "storey": "RDC", "xl": (1, 0, 0),
@@ -314,6 +331,33 @@ class TestLoadCadworkData:
         assert mob.data_walls["S1_W1"]["Charge linéique G"] == 5 * si.kN / si.m
         assert mob.data_walls["S2_W1"]["Charge linéique G"] == 3 * si.kN / si.m
         assert "supérieure à l'étage" in caplog.text
+
+    def test_charge_g_par_etage(self, export, mob, tmp_path):
+        export["sys_walls"][1]["g_k_lin"] = 3.0
+        path = tmp_path / "cadwork.json"
+        path.write_text(json.dumps(export), encoding="utf-8")
+        mob.load_cadwork_data(str(path), g_k_lin=5.0, g_k_lin_etages={"RDC": 4.0})
+        assert mob.data_walls["S1_W1"]["Charge linéique G"] == 4 * si.kN / si.m
+        assert mob.data_walls["S2_W1"]["Charge linéique G"] == 3 * si.kN / si.m
+
+    def test_origine_de_paroi_exportee(self, export, mob, tmp_path):
+        sud = _by_name(export)["Sud"]
+        assert (sud["x_origin"], sud["y_origin"]) == (pytest.approx(-0.1), pytest.approx(0.0))
+        path = tmp_path / "cadwork.json"
+        path.write_text(json.dumps(export), encoding="utf-8")
+        mob.load_cadwork_data(str(path))
+        mob.get_Kser_wall()
+        geo = mob._sys_wall_geometry("S1", mob.data["RDC"]["S1"])
+        (x0, y0), (x1, _y1) = geo["walls"]["S1_W1"]
+        assert (x0, y0, x1) == (pytest.approx(0.0), pytest.approx(0.0), pytest.approx(3.75))
+        (x0, _), _ = geo["walls"]["S1_W2"]
+        assert x0 == pytest.approx(5.2)
+
+    def test_faces_identiques_panneau_double_complet(self, mob):
+        s = mob.add_sys_wall(h_etage=2.7, h_sys_MOB=2.7, l_sys_MOB=3.0, etage="RDC")
+        w = mob.add_wall_to_sys(s, position=0, l_MOB=1.25, couturage_int_rive=150, couturage_int_inter=300)
+        p = mob.add_panel_to_wall(w, h_panel=2700, b_panel=1250, position_panel="Extérieur")
+        assert mob.data_panels[p]["Panneau double"] == "Panneau et organe identiques"
 
     def test_taux_nul_pour_systeme_sans_raideur(self):
         assert EC5.MOB._ratio_percent(float("nan") * si.kN, 0 * si.kN) == float("inf")
