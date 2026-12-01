@@ -1682,8 +1682,19 @@ class MOB(Batiment):
             gable = bool(sys_data.get("gable"))
             h_cut = None
             if gable and pignon_mode == self.MODE_PIGNON[0]:
-                h_cut = min(float(sys_data.get("h_left") or 0), float(sys_data.get("h_right") or 0))
-                h_cut = min(h_cut or sys_data["h_sys_MOB"], sys_data["h_sys_MOB"])
+                h_cut = min(
+                    float(sys_data["h_sys_MOB"] if sys_data.get(k) is None else sys_data[k])
+                    for k in ("h_left", "h_right")
+                )
+                h_cut = min(h_cut, sys_data["h_sys_MOB"])
+                if h_cut < 0.05:
+                    # Pignon triangulaire posé sur le diaphragme : entièrement au-dessus, non contreventant.
+                    logger.warning(
+                        "Import Cadwork : paroi pignon %s sans hauteur sous égout, entièrement au-dessus "
+                        "du diaphragme d'étage : non contreventante (vérification hors plan à part).",
+                        sys_data.get("name") or sys_data.get("cadwork_id"),
+                    )
+                    continue
             elif gable:
                 logger.warning(
                     "Import Cadwork : paroi pignon %s en rampant contreventant, méthode A (EN 1995-1-1 §9.2.4.2) "
@@ -1715,12 +1726,42 @@ class MOB(Batiment):
             if gable:
                 origin_sys["Pignon"] = pignon_mode
             for wall_data in sys_data["walls"]:
-                sides = {p["position_panel"] for p in wall_data["panels"]}
+                kept = []
+                for panel in wall_data["panels"]:
+                    zs = panel.get("z_positions") or [panel.get("z_panel") or 0.0]
+                    z0 = min(float(z) for z in zs) / 1000
+                    h_panel, h_ref = panel["h_panel"], None
+                    if h_cut is not None:
+                        # Pignon à diaphragme d'étage : panneau recoupé à la hauteur de l'égout.
+                        if z0 >= h_cut - 1e-3:
+                            continue
+                        h_panel = min(h_panel, (h_cut - z0) * 1000)
+                    elif gable:
+                        # Rampant contreventant : la pile doit aussi couvrir la hauteur locale sous le rampant.
+                        if panel.get("covers_rampant") is False:
+                            continue
+                        h_ref = (z0 * 1000 + h_panel) if h_panel else None
+                    kept.append((panel, h_panel, h_ref))
+                if not kept:
+                    continue
+                position, l_mob = wall_data["position"], wall_data["l_MOB"]
+                if len(kept) < len(wall_data["panels"]):
+                    # Longueur du mur ramenée aux seuls panneaux retenus (bras de levier de F_t,Ed).
+                    spans = [
+                        (float(x), float(x) + float(p["b_panel"]))
+                        for p, _, _ in kept
+                        for x in (p.get("x_positions") or [p.get("x_panel")])
+                        if x is not None
+                    ]
+                    if spans:
+                        position = min(a for a, _ in spans) / 1000
+                        l_mob = max(b for _, b in spans) / 1000 - position
+                sides = {p["position_panel"] for p, _, _ in kept}
                 ext, inte = "Extérieur" in sides, "Intérieur" in sides
                 wall_name = self.add_wall_to_sys(
                     sys_name,
-                    position=wall_data["position"],
-                    l_MOB=wall_data["l_MOB"],
+                    position=position,
+                    l_MOB=l_mob,
                     couturage_ext_rive=couturage_ext_rive if ext else 0,
                     couturage_ext_inter=couturage_ext_inter if ext else 0,
                     couturage_int_rive=couturage_int_rive if inte else 0,
@@ -1733,17 +1774,7 @@ class MOB(Batiment):
                     w_up_lin=w_up_sys,
                 )
                 keys = {}
-                for panel in wall_data["panels"]:
-                    zs = panel.get("z_positions") or [panel.get("z_panel") or 0.0]
-                    z0 = min(float(z) for z in zs) / 1000
-                    h_panel, h_ref = panel["h_panel"], None
-                    if h_cut is not None:
-                        # Pignon à diaphragme d'étage : panneau recoupé à la hauteur de l'égout.
-                        if z0 >= h_cut - 1e-3:
-                            continue
-                        h_panel = min(h_panel, (h_cut - z0) * 1000)
-                    elif gable:
-                        h_ref = (z0 * 1000 + h_panel) if h_panel else None
+                for panel, h_panel, h_ref in kept:
                     keys[panel["key"]] = self.add_panel_to_wall(
                         wall_name,
                         h_panel=h_panel,
