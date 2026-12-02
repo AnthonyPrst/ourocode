@@ -583,6 +583,30 @@ class Test_Vis_catalogue:
         assert v.n == 2
         assert v.nCis == 1
 
+    def test_references_hbs_plate_et_kop(self, barre_bois):
+        df = Assemblage._data_from_csv(Assemblage, "vis_bois.csv")
+        assert len(df.filter(like="ROTHOBLAAS_HBS_PLATE_HBSPL", axis=0)) == 18
+        assert len(df.filter(like="ROTHOBLAAS_HBS_PLATE_EVO_HBSPLEVO", axis=0)) == 19
+        assert len(df.filter(like="ROTHOBLAAS_KOP_KOP", axis=0)) == 57
+
+        for reference, d, dh, ftensk, myrk in (
+            ("ROTHOBLAAS_HBS_PLATE_HBSPL8160", 8, 13.5, 32000, 33.4),
+            ("ROTHOBLAAS_HBS_PLATE_EVO_HBSPLEVO10180", 10, 16.5, 40000, 45.0),
+            ("ROTHOBLAAS_KOP_KOP12120", 12, 20.88, 32000, 56.0),
+            ("ROTHOBLAAS_KOP_KOP16200", 16, 26.17, 60000, 125.0),
+        ):
+            vis = EC5_Assem.Vis_catalogue(
+                reference=reference,
+                beam_1=barre_bois,
+                beam_2=barre_bois,
+                nCis=1,
+            )
+            assert isinstance(vis, EC5_Assem.Tirefond_sup_6)
+            assert vis.d_vis.value == pytest.approx(d / 1000)
+            assert vis.dh.value == pytest.approx(dh / 1000)
+            assert vis.ftensk.value == pytest.approx(ftensk)
+            assert vis.MyRk[1].value == pytest.approx(myrk)
+
     def test_reference_inconnue(self, barre_bois):
         with pytest.raises(ValueError):
             EC5_Assem.Vis_catalogue(
