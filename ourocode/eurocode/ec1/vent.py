@@ -455,11 +455,205 @@ class Vent(Batiment):
 
         return val()
 
+    @staticmethod
+    def centroide_polygone_3d(points):
+        """Retourne le centre de surface d'un polygone plan en 3D.
+
+        Contrairement à la moyenne des sommets, le résultat est pondéré par
+        l'aire, ce qui est nécessaire pour positionner correctement la
+        résultante de zones triangulaires, trapézoïdales ou non convexes.
+
+        Args:
+            points (list): Sommets ordonnés du polygone, chacun ``(x, y, z)``
+                dans une unité de longueur cohérente.
+
+        Returns:
+            tuple: Coordonnées ``(x, y, z)`` du centre de surface.
+        """
+        pts = [tuple(float(c) for c in p[:3]) for p in points]
+        if len(pts) < 3:
+            raise ValueError("Un polygone 3D doit avoir au moins 3 points.")
+        nx = ny = nz = 0.0
+        for i, p1 in enumerate(pts):
+            p2 = pts[(i + 1) % len(pts)]
+            nx += p1[1] * p2[2] - p1[2] * p2[1]
+            ny += p1[2] * p2[0] - p1[0] * p2[2]
+            nz += p1[0] * p2[1] - p1[1] * p2[0]
+        normale = (nx, ny, nz)
+        axis = max(range(3), key=lambda i: abs(normale[i]))
+        if abs(normale[axis]) < 1e-12:
+            # Polygone dégénéré : repli sur la moyenne des sommets.
+            return tuple(sum(p[i] for p in pts) / len(pts) for i in range(3))
+
+        axes_uv = [i for i in range(3) if i != axis]
+        ua, va = axes_uv
+        somme = cu = cv = 0.0
+        for i, p1 in enumerate(pts):
+            p2 = pts[(i + 1) % len(pts)]
+            cross = p1[ua] * p2[va] - p2[ua] * p1[va]
+            somme += cross
+            cu += (p1[ua] + p2[ua]) * cross
+            cv += (p1[va] + p2[va]) * cross
+        if abs(somme) < 1e-12:
+            return tuple(sum(p[i] for p in pts) / len(pts) for i in range(3))
+        u = cu / (3 * somme)
+        v = cv / (3 * somme)
+
+        # Le polygone est plan : la coordonnée projetée hors du plan 2D est
+        # reconstruite avec l'équation du plan passant par le premier sommet.
+        p0 = pts[0]
+        coord = [0.0, 0.0, 0.0]
+        coord[ua] = u
+        coord[va] = v
+        coord[axis] = p0[axis] - (
+            normale[ua] * (u - p0[ua]) + normale[va] * (v - p0[va])
+        ) / normale[axis]
+        return tuple(coord)
+
+    @staticmethod
+    def resultantes_Fw_zones(zones, qp, cpi_values=None, vertical_axis=2):
+        """Calcule les résultantes de vent et leurs points d'application par zonage.
+
+        Les efforts élémentaires suivent la logique des tableaux de quantification
+        EC1 : la composante horizontale est la somme des pressions extérieures
+        ``qp·Cpe·A`` projetée sur le plan horizontal (murs et toiture), tandis
+        que la composante verticale de toiture est calculée avec la pression
+        nette ``qp·(Cpe - Cpi)·A`` pour chaque cas de pression intérieure. Les
+        positions sont les barycentres des efforts élémentaires signés :
+        ``XG = Σ(Fi·xi) / ΣFi`` (idem sur Y et Z). Une position peut donc sortir
+        de l'emprise du bâtiment lorsque la résultante nette est faible.
+
+        Args:
+            zones (list): Zones planes sous la forme de dictionnaires contenant :
+
+                - ``aire`` (float): surface réelle de la zone (m²) ;
+                - ``centre`` (tuple): centre de surface ``(x, y, z)`` (m), par exemple
+                  issu de :meth:`centroide_polygone_3d` ;
+                - ``normale`` (tuple): normale unitaire extérieure à la surface ;
+                - ``cpe`` (float): coefficient de pression extérieure de la zone ;
+                - ``zone`` (str, optionnel): nom de la zone, repris dans le détail.
+
+            qp (float): Pression dynamique de pointe, dans une unité de force par
+                surface. Avec ``qp`` en kN/m², les résultantes sont en kN.
+            cpi_values (list, optional): Coefficients de pression intérieure pour
+                lesquels la résultante verticale est calculée. Par défaut
+                ``[+0.2, -0.3]`` (EN 1991-1-4 §7.2.9).
+            vertical_axis (int): Indice de l'axe vertical dans les tuples de
+                coordonnées : 0, 1 ou 2. Defaults to 2 (Z vertical).
+
+        Returns:
+            dict: ``{"horizontal": ..., "vertical": {cpi: ...}}``. Chaque
+            résultante contient ``Fw`` (norme horizontale ou composante verticale
+            signée), ``vecteur`` et ``point`` (``None`` si la résultante est
+            nulle), ainsi que ``details`` par zone.
+        """
+        if vertical_axis not in (0, 1, 2):
+            raise ValueError("vertical_axis doit valoir 0, 1 ou 2.")
+        cpi_values = list(Vent.CPI if cpi_values is None else cpi_values)
+        qp = float(qp)
+        axes_h = [i for i in range(3) if i != vertical_axis]
+        contributions = []
+
+        for index, zone in enumerate(zones or []):
+            try:
+                aire = float(zone["aire"])
+                centre = tuple(float(c) for c in zone["centre"][:3])
+                normale = tuple(float(c) for c in zone["normale"][:3])
+                cpe = float(zone["cpe"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Chaque zone doit contenir aire, centre, normale et cpe numériques."
+                ) from exc
+            norme_n = mt.sqrt(sum(c * c for c in normale))
+            if aire <= 0 or norme_n < 1e-12:
+                continue
+            n = tuple(c / norme_n for c in normale)
+            # Une pression extérieure positive pousse vers l'intérieur de la
+            # surface (-n) ; une dépression négative tire vers l'extérieur.
+            force = tuple(-qp * cpe * aire * c for c in n)
+            detail = {
+                "index": index,
+                "zone": zone.get("zone", zone.get("name", str(index))),
+                "aire": aire,
+                "centre": centre,
+                "normale": n,
+                "cpe": cpe,
+                "force": force,
+            }
+            contributions.append(detail)
+
+        somme_h = [sum(c["force"][i] for c in contributions) for i in axes_h]
+        fw_h = mt.hypot(*somme_h)
+        vecteur_h = [0.0, 0.0, 0.0]
+        for i, value in zip(axes_h, somme_h):
+            vecteur_h[i] = value
+        point_h = None
+        if fw_h > 1e-12:
+            direction = {i: vecteur_h[i] / fw_h for i in axes_h}
+            moments = [0.0, 0.0, 0.0]
+            denom = 0.0
+            for c in contributions:
+                # Projection signée de chaque effort sur la direction de la
+                # résultante : équivalent au fw(Ai) des tableaux EC1.
+                effort = sum(c["force"][i] * direction[i] for i in axes_h)
+                denom += effort
+                for axis in range(3):
+                    moments[axis] += effort * c["centre"][axis]
+            if abs(denom) > 1e-12:
+                point_h = tuple(moments[axis] / denom for axis in range(3))
+
+        vertical = {}
+        for cpi in cpi_values:
+            total = 0.0
+            moments = [0.0, 0.0, 0.0]
+            details_v = []
+            for c in contributions:
+                w_net = qp * (c["cpe"] - float(cpi))
+                effort = -w_net * c["aire"] * c["normale"][vertical_axis]
+                total += effort
+                for axis in range(3):
+                    moments[axis] += effort * c["centre"][axis]
+                details_v.append({**c, "cpi": float(cpi), "effort_vertical": effort})
+            vecteur_v = [0.0, 0.0, 0.0]
+            vecteur_v[vertical_axis] = total
+            point_v = None
+            if abs(total) > 1e-12:
+                point_v = tuple(moments[axis] / total for axis in range(3))
+            vertical[float(cpi)] = {
+                "Fw": total,
+                "vecteur": tuple(vecteur_v),
+                "point": point_v,
+                "details": details_v,
+            }
+
+        return {
+            "horizontal": {
+                "Fw": fw_h,
+                "vecteur": tuple(vecteur_h),
+                "point": point_h,
+                "details": contributions,
+            },
+            "vertical": vertical,
+        }
+
     def Fw_e(self, Aref: float):
         pass  # 5.5
 
     def Fw_i(self, Aref: float):
         pass  # 5.6
+
+    @staticmethod
+    def aire_reference_frottement(longueur_vent, largeur_travers, hauteur, largeur_toiture=None):
+        """Aire de référence Afr des surfaces parallèles au vent (EN 1991-1-4 §7.5).
+
+        La bande amont de longueur x = min(2·b, 4·h) est exclue. ``largeur_toiture``
+        est la largeur développée de toiture perpendiculaire au vent (largeur en plan
+        pour une terrasse, somme des largeurs de versants sinon).
+        """
+        x = min(2.0 * float(largeur_travers), 4.0 * float(hauteur))
+        longueur = max(0.0, float(longueur_vent) - x)
+        largeur_toit = float(largeur_travers if largeur_toiture is None else largeur_toiture)
+        return (2.0 * float(hauteur) + largeur_toit) * longueur
 
     def Ffr(self, Afr: float, Cfr: str = CFR):
         """Retourne les forces de frottement sur le bâtiment en N selon l'EN 1991-1-4 §5.7/7.5.
@@ -541,6 +735,8 @@ class Murs_verticaux(Vent):
 
             self._wind_direction[cle]["geometrie"] = self._geo()
             self._wind_direction[cle]["Cpe"] = self._Cpe(cle)
+            self.K_red_U()
+            self._wind_direction[cle]["Kred_U"] = self.Kred_U
 
             if cle == "90°":
                 self.b_bat, self.d_bat = self.d_bat, self.b_bat
@@ -625,6 +821,10 @@ class Murs_verticaux(Vent):
 
     def get_wind_dict(self) -> dict:
         return self._wind_direction
+
+    def get_K_red_U(self, dir=("0°", "90°")):
+        """Coefficient de défaut de corrélation KredU pour la direction de vent."""
+        return self._wind_direction[dir]["Kred_U"]
 
     def get_geo(self, dir=("0°", "90°")):
         """Retourne les dimensions des zones de pression pour la direction de vent donnée.
@@ -1215,7 +1415,7 @@ class Toiture_4_pants(Vent):
 
         Le calcul est effectué pour les directions de vent 0° et 90° (fig. 7.9).
         Zones : F, G, H (versant au vent), I, J, K, L, M (croupes et versant sous le vent) à 0°,
-        et F, G, H, I, J, M, N à 90°. Les C_pe (tab. 7.5) sont les mêmes pour les deux directions
+        et F, G, H, I, J, L, M, N à 90°. Les C_pe (tab. 7.5) sont les mêmes pour les deux directions
         mais dépendent de la pente du versant au vent : alpha_toit à 0°, alpha_toit_90 à 90°.
 
         Hypothèses : toiture symétrique, croupes à 45° en plan (retrait de croupe = d_bat/2,
@@ -1299,11 +1499,14 @@ class Toiture_4_pants(Vent):
                     "J": {"Longueur": d / 2, "Largeur": s_hip, "Surface": s_hip * (d / 2) / cos_a},
                 }
             case "90°":
-                # Versant de croupe au vent : F, G, H ; versants latéraux : M, N ; croupe sous le vent : J, I
+                # Versant de croupe au vent : F, G, H ; versants latéraux : L (bande e/10
+                # le long des arêtiers au vent), M, N ; croupe sous le vent : J, I
                 triangle = b**2 / 4
                 bande = (b + b - 2 * e / 10) / 2 * (e / 10)
                 aire_versant = (2 * d - b) * b / 4
-                m_plan = min(e / 2, b / 2) ** 2 / 2 + (e / 2 - min(e / 2, b / 2)) * (b / 2)
+                m2 = min(e / 2, b / 2)
+                m_plan = m2**2 / 2 + (e / 2 - m2) * (b / 2)
+                l_plan = s_hip * (b / 2)
                 geometrie = {
                     "F": {"Longueur": e / 4, "Largeur": e / 10, "Surface": (e / 4) * (e / 10) / cos_a},
                     "G": {"Longueur": b - e / 2, "Largeur": e / 10, "Surface": (b - e / 2) * (e / 10) / cos_a},
@@ -1312,8 +1515,9 @@ class Toiture_4_pants(Vent):
                         "Largeur": b / 2 - e / 10,
                         "Surface": (triangle - bande) / cos_a,
                     },
-                    "M": {"Longueur": e / 2, "Largeur": b / 2, "Surface": m_plan / cos_a},
-                    "N": {"Longueur": d - e / 2, "Largeur": b / 2, "Surface": (aire_versant - m_plan) / cos_a},
+                    "L": {"Longueur": b / 2, "Largeur": s_hip, "Surface": l_plan / cos_a},
+                    "M": {"Longueur": e / 2, "Largeur": b / 2, "Surface": (m_plan - s_hip * m2) / cos_a},
+                    "N": {"Longueur": d - e / 2, "Largeur": b / 2, "Surface": (aire_versant - m_plan - s_hip * (b / 2 - m2)) / cos_a},
                     "J": {"Longueur": b / 2, "Largeur": s_hip, "Surface": 2 * s_hip * (b / 2) / cos_a},
                     "I": {
                         "Longueur": b / 2,

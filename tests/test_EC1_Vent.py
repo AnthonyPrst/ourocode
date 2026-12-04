@@ -169,7 +169,18 @@ class TestToiture4Pants:
     def test_zones_0_et_90(self):
         t = Toiture_4_pants(load_area=10, z=8, **{**METRO, "h_bat": 8, "b_bat": 30, "d_bat": 20, "alpha_toit": 30})
         assert set(t.get_geo("0°")) == {"F", "G", "H", "I", "J", "K", "L", "M"}
-        assert set(t.get_geo("90°")) == {"F", "G", "H", "I", "J", "M", "N"}
+        assert set(t.get_geo("90°")) == {"F", "G", "H", "I", "J", "L", "M", "N"}
+
+    def test_surface_versant_conservee_90(self):
+        """À 90°, L (bande le long des arêtiers, fig. 7.9b) est déduite de M/N :
+        la somme L+M+N reste la surface du versant."""
+        t = Toiture_4_pants(load_area=10, z=8, **{**METRO, "h_bat": 8, "b_bat": 30, "d_bat": 20, "alpha_toit": 30})
+        geo = t.get_geo("90°")
+        cos_a = mt.cos(mt.radians(30))
+        aire_versant = (2 * 30 - 20) * 20 / 4 / cos_a
+        total = sum(geo[z]["Surface"].value for z in ("L", "M", "N"))
+        assert total == pytest.approx(aire_versant, rel=1e-9)
+        assert geo["L"]["Surface"].value > 0 and geo["N"]["Surface"].value > 0
 
     def test_cpe_tableau_7_5_alpha_30(self):
         t = Toiture_4_pants(load_area=10, z=8, **{**METRO, "h_bat": 8, "b_bat": 30, "d_bat": 20, "alpha_toit": 30})
@@ -227,3 +238,60 @@ class TestToitureMultiple:
                 load_area=10, nb_travees=1, z=8,
                 **{**METRO, "h_bat": 8, "b_bat": 30, "d_bat": 30, "alpha_toit": 15},
             )
+
+
+class TestResultantesFwZones:
+    def test_centroide_polygone_vertical_et_triangle(self):
+        rectangle = [(0, 2, 0), (4, 2, 0), (4, 2, 6), (0, 2, 6)]
+        assert Vent.centroide_polygone_3d(rectangle) == pytest.approx((2, 2, 3))
+
+        triangle = [(0, 0, 0), (6, 0, 0), (0, 3, 0)]
+        assert Vent.centroide_polygone_3d(triangle) == pytest.approx((2, 1, 0))
+
+    def test_resultante_horizontale_position_ponderee(self):
+        # Deux murs dans le plan XY : la pression positive au vent et la
+        # dépression sous le vent poussent toutes deux vers +Z.
+        zones = [
+            {"zone": "D", "aire": 10, "centre": (5, 1, 0), "normale": (0, 0, -1), "cpe": 0.8},
+            {"zone": "E", "aire": 10, "centre": (5, 2, 10), "normale": (0, 0, 1), "cpe": -0.4},
+        ]
+        res = Vent.resultantes_Fw_zones(zones, qp=1.0, vertical_axis=1)["horizontal"]
+        assert res["Fw"] == pytest.approx(12.0)
+        assert res["vecteur"] == pytest.approx((0.0, 0.0, 12.0))
+        assert res["point"] == pytest.approx((5.0, 4 / 3, 10 / 3))
+
+    def test_resultante_verticale_deux_cpi(self):
+        # Toiture horizontale, normale extérieure +Y : Cpe - Cpi négatif
+        # produit un soulèvement (+Y) dans le repère de l'outil climatique.
+        zones = [
+            {"zone": "H", "aire": 20, "centre": (4, 6, 5), "normale": (0, 1, 0), "cpe": -0.5},
+        ]
+        res = Vent.resultantes_Fw_zones(zones, qp=1.0, vertical_axis=1)["vertical"]
+        assert res[0.2]["Fw"] == pytest.approx(14.0)
+        assert res[-0.3]["Fw"] == pytest.approx(4.0)
+        assert res[0.2]["point"] == pytest.approx((4, 6, 5))
+        assert res[-0.3]["point"] == pytest.approx((4, 6, 5))
+
+    def test_position_verticale_signee_peut_sortir_du_batiment(self):
+        # Somme nette faible par compensation : le barycentre algébrique est
+        # éloigné, comme dans les tableaux de quantification EC1.
+        zones = [
+            {"zone": "H", "aire": 10, "centre": (0, 0, 0), "normale": (0, 1, 0), "cpe": 0.6},
+            {"zone": "I", "aire": 10, "centre": (0, 0, 10), "normale": (0, 1, 0), "cpe": -0.5},
+        ]
+        res = Vent.resultantes_Fw_zones(zones, qp=1.0, cpi_values=[0.2], vertical_axis=1)["vertical"][0.2]
+        assert res["Fw"] == pytest.approx(3.0)
+        assert res["point"][2] == pytest.approx(70 / 3)
+
+
+def test_murs_verticaux_kredu_depend_du_sens_du_vent():
+    murs = Murs_verticaux(load_area=10, h_bat=20, d_bat=10, b_bat=15,
+                          alpha_toit=30, code_INSEE=73215, alt=400, z=20)
+    assert murs.get_K_red_U("0°") == pytest.approx(0.8875)
+    assert murs.get_K_red_U("90°") == pytest.approx(0.85 + 0.15 * ((20 / 15 - 1) / 4))
+
+
+def test_aire_reference_frottement():
+    assert Vent.aire_reference_frottement(30, 10, 5) == pytest.approx((10 + 10) * 10)
+    assert Vent.aire_reference_frottement(10, 15, 7, largeur_toiture=18) == pytest.approx(0)
+    assert Vent.aire_reference_frottement(40, 15, 7, largeur_toiture=18) == pytest.approx((14 + 18) * 12)

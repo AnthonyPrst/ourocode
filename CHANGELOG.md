@@ -5,6 +5,19 @@ Toutes les modifications notables de ce projet seront documentées dans ce fichi
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/),
 et ce projet adhère au [Semantic Versioning](https://semver.org/lang/fr/).
 
+## [2.5.0]
+
+### Added
+- **Catalogue vis ROTHOBLAAS** : ajout des gammes HBS PLATE, HBS PLATE EVO et des tirefonds KOP zingués marqués CE dans `data/vis_bois.csv`.
+- **Vent** : prise en compte du coefficient `K_red,U` directionnel, de l'aire de référence de frottement et du calcul des résultantes extérieures par zonage avec points d'application barycentriques.
+- **MOB multi-étages** : import Cadwork 3D, gestion des murs pignons, positions exactes des parois et panneaux, continuité verticale, descente des efforts et charges stabilisantes par mur ou par étage.
+- **Vent sur MOB** : répartition des résultantes horizontales par niveau et descente du vent ascendant de toiture jusqu'aux fondations.
+
+### Fixed
+- **MOB** : correction de nombreux cas limites concernant les trumeaux, panneaux contreventants, continuité entre étages, position des murs importés, panneaux doubles, ancrages, systèmes sans raideur et libellés d'étages.
+- **Cadwork** : fiabilisation de l'export/import, avec continuité et découpe des panneaux autour des ouvertures, correction de la conversion des géométries et visualisation des parois secondaires.
+- **Calculs divers** : correction de la raideur des agrafes, de la sérialisation hors environnement Qt et des zones de vent des toitures à quatre pans à 90°.
+
 ## [2.4.0]
 
 ### Fixed

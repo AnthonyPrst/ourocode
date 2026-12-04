@@ -243,10 +243,14 @@ class Test_Agrafe:
         assert agrafe._nef == 9
 
     def test_Kser_ass(self, agrafe):
-        assert agrafe.Kser_ass()[1].value == 14281.908958018748
+        assert agrafe.Kser_ass()[1].value == pytest.approx(3587453.3327702433)
+
+    def test_Kser_unite_force_par_longueur(self, agrafe):
+        """Kser doit rester une raideur N/mm, sans unité résiduelle de d**0.8."""
+        assert float(agrafe.Kser()[1] / (si.N / si.mm)) == pytest.approx(398.60592586336037)
 
     def test_Ku_ass(self, agrafe):
-        assert agrafe.Ku_ass()[1].value == 9521.272638679166
+        assert agrafe.Ku_ass()[1].value == pytest.approx(2391635.555180162)
 
     def test_pince(self, agrafe):
         print(agrafe.pince["barre 2"])
@@ -578,6 +582,30 @@ class Test_Vis_catalogue:
         assert v.l.value == pytest.approx(0.100)
         assert v.n == 2
         assert v.nCis == 1
+
+    def test_references_hbs_plate_et_kop(self, barre_bois):
+        df = Assemblage._data_from_csv(Assemblage, "vis_bois.csv")
+        assert len(df.filter(like="ROTHOBLAAS_HBS_PLATE_HBSPL", axis=0)) == 18
+        assert len(df.filter(like="ROTHOBLAAS_HBS_PLATE_EVO_HBSPLEVO", axis=0)) == 19
+        assert len(df.filter(like="ROTHOBLAAS_KOP_KOP", axis=0)) == 57
+
+        for reference, d, dh, ftensk, myrk in (
+            ("ROTHOBLAAS_HBS_PLATE_HBSPL8160", 8, 13.5, 32000, 33.4),
+            ("ROTHOBLAAS_HBS_PLATE_EVO_HBSPLEVO10180", 10, 16.5, 40000, 45.0),
+            ("ROTHOBLAAS_KOP_KOP12120", 12, 20.88, 32000, 56.0),
+            ("ROTHOBLAAS_KOP_KOP16200", 16, 26.17, 60000, 125.0),
+        ):
+            vis = EC5_Assem.Vis_catalogue(
+                reference=reference,
+                beam_1=barre_bois,
+                beam_2=barre_bois,
+                nCis=1,
+            )
+            assert isinstance(vis, EC5_Assem.Tirefond_sup_6)
+            assert vis.d_vis.value == pytest.approx(d / 1000)
+            assert vis.dh.value == pytest.approx(dh / 1000)
+            assert vis.ftensk.value == pytest.approx(ftensk)
+            assert vis.MyRk[1].value == pytest.approx(myrk)
 
     def test_reference_inconnue(self, barre_bois):
         with pytest.raises(ValueError):
